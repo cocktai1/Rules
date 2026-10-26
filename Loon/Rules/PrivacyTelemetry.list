@@ -2,8 +2,8 @@
 # 说明：拦截部分崩溃报告、性能监控及遥测上报，可能影响故障诊断
 
 # ===== Sentry 错误与崩溃上报 =====
-DOMAIN-SUFFIX,o33249.ingest.us.sentry.io
-DOMAIN-SUFFIX,o324374.ingest.sentry.io
+DOMAIN-SUFFIX,ingest.us.sentry.io
+DOMAIN-SUFFIX,ingest.sentry.io
 
 # ===== 网络错误报告 =====
 DOMAIN-SUFFIX,aefd.nelreports.net
