@@ -298,7 +298,7 @@
 
     const DEFAULT_PROBE_DOMAIN = "cloudflare.com";
     const VALID_ACTIONS = new Set(["optimize", "diagnose", "view-last", "clear-history", "update-cidrs"]);
-    const VALID_PROBE_MODES = new Set(["auto", "http-direct", "https-node"]);
+    const VALID_PROBE_MODES = new Set(["http-node", "http-direct", "https-node"]);
 
     const MODE_PRESETS = {
       quick: {
@@ -449,8 +449,9 @@
       const parsedProbeDomain = utils.normalizeDomain(rawProbeDomain);
       const probeDomainInvalid = Boolean(rawProbeDomain && !parsedProbeDomain);
 
-      const requestedProbeMode = cleanText(fields.probe_mode, "auto").toLowerCase();
-      const probeMode = VALID_PROBE_MODES.has(requestedProbeMode) ? requestedProbeMode : "auto";
+      const requestedProbeMode = cleanText(fields.probe_mode, "http-node").toLowerCase();
+      const normalizedProbeMode = requestedProbeMode === "auto" ? "http-node" : requestedProbeMode;
+      const probeMode = VALID_PROBE_MODES.has(normalizedProbeMode) ? normalizedProbeMode : "http-node";
 
       const requestedMode = cleanText(fields.mode, "balanced").toLowerCase();
       const mode = Object.prototype.hasOwnProperty.call(MODE_PRESETS, requestedMode) ? requestedMode : "balanced";
@@ -459,7 +460,7 @@
       const top = utils.boundedInt(cleanText(fields.top, "3"), 3, 1, 5);
       const history = utils.parseBool(isPlaceholder(fields.history) ? true : fields.history, true);
       const speed = utils.parseBool(isPlaceholder(fields.speed) ? false : fields.speed, false);
-      const dnsLookup = utils.parseBool(isPlaceholder(fields.dns_lookup) ? false : fields.dns_lookup, false);
+      const dnsLookup = utils.parseBool(isPlaceholder(fields.dns_lookup) ? true : fields.dns_lookup, true);
       const hostFormat = cleanText(fields.host_format, "line").toLowerCase() === "section" ? "section" : "line";
       const useInProxy = utils.parseBool(isPlaceholder(fields.use_in_proxy) ? false : fields.use_in_proxy, false);
 
@@ -1631,6 +1632,7 @@
 
     const DEFAULT_PROBE_DOMAIN = "cloudflare.com";
     const DEFAULT_SPEED_HOST = "speed.cloudflare.com";
+    const NEGATIVE_CONTROL_IP = "192.0.2.1";
     const DEFAULT_SAFARI_UA =
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
 
@@ -1921,9 +1923,10 @@
         config.probeUrl && config.probeUrl.toLowerCase().startsWith("http://") ? config.probeUrl : "";
       const isTinyConnectivityProbe = !customHttpProbe || /generate_204|cdn-cgi\/trace/i.test(customHttpProbe);
       const customConnParsed = customHttpProbe && isTinyConnectivityProbe ? parseUrlPath(customHttpProbe) : null;
+      const reqMode = config.probeMode === "auto" ? "http-node" : config.probeMode || "http-node";
 
       return {
-        requestedProbeMode: config.probeMode || "auto",
+        requestedProbeMode: reqMode,
         probeDomain,
         connectivityPath: customConnParsed ? customConnParsed.path : "/cdn-cgi/trace",
         connectivityPort: customConnParsed && customConnParsed.port ? customConnParsed.port : null,
@@ -2005,11 +2008,12 @@
     }
 
     async function runSingleConnectivityProbe(candidate, plan, activeMethod, timeoutMs, env) {
+      const portSuffix = plan.connectivityPort ? `:${plan.connectivityPort}` : "";
       if (activeMethod === "https-node") {
         const res = await runtime.httpRequest(
           "get",
           {
-            url: `http://${plan.probeDomain}${plan.connectivityPath}`,
+            url: `http://${plan.probeDomain}${portSuffix}${plan.connectivityPath}`,
             node: buildInlineHttpsNode(candidate.ip, plan.probeDomain),
             timeout: timeoutMs,
             headers: {
@@ -2025,7 +2029,26 @@
         return { res, ...evalRes };
       }
 
-      const portSuffix = plan.connectivityPort ? `:${plan.connectivityPort}` : "";
+      if (activeMethod === "http-node") {
+        const res = await runtime.httpRequest(
+          "get",
+          {
+            url: `http://${plan.probeDomain}${portSuffix}${plan.connectivityPath}`,
+            node: buildInlineHttpNode(candidate.ip),
+            timeout: timeoutMs,
+            headers: {
+              "User-Agent": DEFAULT_SAFARI_UA,
+              Accept: "*/*",
+              "Cache-Control": "no-cache",
+            },
+          },
+          env,
+          { retainBody: true, maxRetainedChars: 4096 }
+        );
+        const evalRes = evaluateEdgeResponse(res, plan.probeDomain, "http-node");
+        return { res, ...evalRes };
+      }
+
       const res = await runtime.httpRequest(
         "get",
         {
@@ -2063,6 +2086,17 @@
               "binary-mode": true,
               headers: {
                 Host: `${parsed.host}${portSuffix}`,
+                "User-Agent": DEFAULT_SAFARI_UA,
+                "Cache-Control": "no-cache",
+              },
+            }
+          : activeMethod === "http-node"
+          ? {
+              url: `http://${parsed.host}${portSuffix}${parsed.path}`,
+              node: buildInlineHttpNode(candidate.ip),
+              timeout: timeoutMs,
+              "binary-mode": true,
+              headers: {
                 "User-Agent": DEFAULT_SAFARI_UA,
                 "Cache-Control": "no-cache",
               },
@@ -2168,15 +2202,19 @@
         candidateStates.set(item.ip, initCandidateState(item));
       }
 
-      let activeMethod = plan.requestedProbeMode === "https-node" ? "https-node" : "http-direct";
+      let activeMethod =
+        plan.requestedProbeMode === "https-node"
+          ? "https-node"
+          : plan.requestedProbeMode === "http-direct"
+          ? "http-direct"
+          : "http-node";
       let capabilityNote = "";
 
-      if ((plan.requestedProbeMode === "auto" || plan.requestedProbeMode === "https-node") && candidates.length > 0) {
+      if (activeMethod === "https-node" && candidates.length > 0) {
         const cap = await probeHttpsNodeCapability(candidates[0], plan, env, budget);
         if (cap.supported) {
-          activeMethod = "https-node";
           capabilityNote = cap.detail;
-        } else if (plan.requestedProbeMode === "https-node") {
+        } else {
           return {
             rows: Array.from(candidateStates.values()),
             edgeReferenceCandidates: [],
@@ -2184,7 +2222,7 @@
             capabilityNote: cap.detail || cap.reason,
             preflightAborted: true,
             preflightReason: "https-node-unsupported",
-            preflightMessage: `原生 443 https 节点探测预检未通过 (${cap.reason})。可改用“诊断”排查或将 probe_mode 切换为 auto/http-direct。`,
+            preflightMessage: `原生 443 https 节点探测预检未通过 (${cap.reason})。可运行“诊断”排查或将探测方式切回推荐的 http-node。`,
             systemicFailure: true,
             budget: {
               elapsedMs: budget.elapsedMs(),
@@ -2201,9 +2239,6 @@
             throughputRateLimited: false,
             throughputNote: "原生 443 探测未支持，已终止。",
           };
-        } else {
-          activeMethod = "http-direct";
-          capabilityNote = `443原生探测不可用(${cap.reason})，自动切换 HTTP 80 DIRECT`;
         }
       }
 
@@ -2254,13 +2289,46 @@
         }
       }
 
-      // Preflight batch
+      // Preflight batch (+ parallel 192.0.2.1 negative isolation check for http-node)
       const preflightCount = Math.min(preset.preflightCount || 4, candidates.length);
       const preflightBatch = candidates.slice(0, preflightCount);
       const remainingBatch = candidates.slice(preflightCount);
 
+      let httpNodeNegRes = null;
+      const portSuffix = plan.connectivityPort ? `:${plan.connectivityPort}` : "";
+      const negControlPromise =
+        activeMethod === "http-node" && budget.tryReserve(2500)
+          ? runtime
+              .httpRequest(
+                "get",
+                {
+                  url: `http://${plan.probeDomain}${portSuffix}${plan.connectivityPath}`,
+                  node: buildInlineHttpNode(NEGATIVE_CONTROL_IP),
+                  timeout: 2500,
+                  headers: { "User-Agent": DEFAULT_SAFARI_UA, "Cache-Control": "no-cache" },
+                },
+                env,
+                { retainBody: false }
+              )
+              .then((r) => {
+                budget.recordCompletion(r);
+                httpNodeNegRes = r;
+              })
+          : Promise.resolve();
+
       const preflightLimiter = utils.createLimiter(preset.preflightConcurrency || 2);
-      await Promise.all(preflightBatch.map((item) => preflightLimiter(() => executeFirstProbe(item))));
+      await Promise.all([
+        negControlPromise,
+        ...preflightBatch.map((item) => preflightLimiter(() => executeFirstProbe(item))),
+      ]);
+
+      if (activeMethod === "http-node" && httpNodeNegRes) {
+        if (httpNodeNegRes.ok) {
+          debugSamples.unshift(`隔离检查异常: ${NEGATIVE_CONTROL_IP} 返回 HTTP ${httpNodeNegRes.status}`);
+        } else {
+          debugSamples.unshift(`隔离校验(${NEGATIVE_CONTROL_IP}): 已拦截(${httpNodeNegRes.errorType})`);
+        }
+      }
 
       const preflightStates = preflightBatch.map((item) => candidateStates.get(item.ip));
       const preflightVerifiedCount = preflightStates.filter((s) => s.firstProbeOk).length;
@@ -2271,11 +2339,21 @@
       let preflightReason = "";
       let preflightMessage = "";
 
-      if (preflightVerifiedCount === 0 && (preflight1003Count > 0 || preflightWafCount > 0)) {
+      if (activeMethod === "http-node" && httpNodeNegRes && httpNodeNegRes.ok) {
+        preflightAborted = true;
+        preflightReason = "http-node-binding-invalid";
+        preflightMessage =
+          "安全校验失败：内联 http 节点对负对照 192.0.2.1 意外返回成功（疑似回退走 DNS 而非直连目标 IP），已安全中止并拒绝输出伪优选规则。";
+        // Clear preflight false positives so scorer never emits unverified winners
+        for (const st of candidateStates.values()) {
+          st.firstProbeOk = false;
+          st.successes = 0;
+        }
+      } else if (preflightVerifiedCount === 0 && (preflight1003Count > 0 || preflightWafCount > 0)) {
         preflightAborted = true;
         preflightReason = preflight1003Count >= preflightWafCount ? "l1-host-unverified-1003" : "l1-waf-blocked";
         preflightMessage = preflight1003Count >= preflightWafCount
-          ? `HTTP 探测收到 Cloudflare 1003 边缘拒绝（Host "${plan.probeDomain}" 未能在 http://<IP> 下通过边缘路由验证），已提前停止扫描。请运行“CF Optimizer · 网络能力诊断”确认环境。`
+          ? `HTTP 探测收到 Cloudflare 1003 边缘拒绝（"${plan.probeDomain}" 未能在当前方式下通过边缘路由验证），已提前停止扫描。请运行“CF Optimizer · 网络能力诊断”确认环境。`
           : `HTTP 探测被 "${plan.probeDomain}" WAF/验证页拦截 (403)，已提前停止扫描。请更换“测速业务域名(probe_domain)”（如 cloudflare.com）。`;
       }
 
@@ -2463,6 +2541,7 @@
     return {
       DEFAULT_PROBE_DOMAIN,
       DEFAULT_SPEED_HOST,
+      NEGATIVE_CONTROL_IP,
       DEFAULT_SAFARI_UA,
       createBudgetController,
       parseColoFromCfRay,
@@ -2855,9 +2934,9 @@
         return "L2 原生 443 TLS+SNI+严格证书校验优选（无用户代理节点，已通过错 SNI 负对照验证）";
       }
       if (label.startsWith("L1-HTTP80+测速")) {
-        return "L1 HTTP 80 DIRECT 直连 + 显式 HTTP 探针小流量测速（未涵盖 443 TLS 握手）";
+        return "L1 HTTP 80 DIRECT 直连 + 显式 HTTP 探针小流量测速（含 192.0.2.1 目标隔离验证，未包含 443 TLS 握手）";
       }
-      return "L1 HTTP 80 DIRECT 直连边缘可达性与端到端 RTT 优选（受限于 Loon Script API，纯脚本层无法原生无节点直测 TCP 443 SYN-ACK 或固定 IP HTTPS 下载）";
+      return "L1 HTTP 80 DIRECT 直连边缘优选（通过内联 HTTP 节点直连目标 IP 并经 192.0.2.1 隔离对照，规避 iOS Host 改写 1003；受 Loon API 与实机核查限制，未含 443 TLS 或 HTTPS 下载带宽）";
     }
 
     function formatDebugLinesForNotification(debugLogs, maxChars = 1100) {
@@ -3834,6 +3913,8 @@
           const reasonTitle = probeResult.preflightAborted
             ? probeResult.preflightReason === "https-node-unsupported"
               ? "原生 443 https 节点探测预检未通过"
+              : probeResult.preflightReason === "http-node-binding-invalid"
+              ? "内联 HTTP 节点 IP 绑定安全检验未通过"
               : "HTTP 探测未能验证业务域名路由"
             : probeResult.systemicFailure
             ? "所有探测均超时或无响应，可能当前网络或对应端口受限"
