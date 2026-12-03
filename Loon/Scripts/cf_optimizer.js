@@ -555,6 +555,7 @@
         history,
         speed,
         dnsLookup,
+        communitySeeds: utils.parseBool(fields.community_seeds, false),
         hostFormat,
         useInProxy,
         shortcutName,
@@ -1659,6 +1660,7 @@
         customIps = [],
         dnsIps = [],
         historySeeds = [],
+        communitySeeds = [],
         cidrMeta = SNAPSHOT_META,
         rng = Math.random,
       } = options;
@@ -1708,6 +1710,14 @@
       for (const ip of customIps) {
         if (candidates.length >= maxSeedStageLimit) break;
         tryAdd(ip, "custom");
+      }
+
+      // Leave room for the device's own history and fresh CIDR sampling.
+      const maxCommunitySeeds = Math.floor(limit / 3);
+      let addedCommunity = 0;
+      for (const { ip, source } of communitySeeds) {
+        if (addedCommunity >= maxCommunitySeeds || candidates.length >= maxSeedStageLimit) break;
+        if (tryAdd(ip, source)) addedCommunity += 1;
       }
 
       // 4. Historical winners (up to ~40% of total limit, staying below explore reserve)
@@ -1777,6 +1787,7 @@
       return {
         candidates,
         rejected,
+        addedCommunity,
         cidrMeta,
       };
     }
@@ -1791,6 +1802,55 @@
       buildCandidatePool,
       getEffectiveCidrMeta,
     };
+  })();
+
+  // --- src/community-seeds.js ---
+  const _mod_community_seeds = (function () {
+    const utils = _mod_utils;
+    const runtime = _mod_runtime;
+
+    const SOURCES = [
+      { id: "bestcf-ipdb", label: "IPDB", url: "https://raw.githubusercontent.com/ymyuuu/IPDB/main/BestCF/bestcfv4.txt" },
+      { id: "bestcf-cfipv4db", label: "cfipv4db", url: "https://raw.githubusercontent.com/yuanxiawan/cfipv4db/main/cfip.txt" },
+    ];
+    const MAX_LIST_BYTES = 16 * 1024;
+    const MAX_SOURCE_IPS = 64;
+
+    function parseList(body, cfEntries) {
+      const ips = new Set();
+      for (const line of body.split(/\r?\n/)) {
+        const match = line.trim().match(/^(\d{1,3}(?:\.\d{1,3}){3})(?:\s*#.*)?$/);
+        if (match && utils.isValidCloudflareIPv4(match[1], cfEntries)) ips.add(match[1]);
+        if (ips.size >= MAX_SOURCE_IPS) break;
+      }
+      return [...ips];
+    }
+
+    async function loadCommunitySeeds(cfEntries, env) {
+      const sources = await Promise.all(SOURCES.map(async (source) => {
+        const response = await runtime.httpRequest("get", {
+          url: source.url,
+          timeout: 2500,
+          headers: { Accept: "text/plain" },
+        }, env, { retainBody: true, maxRetainedChars: MAX_LIST_BYTES });
+        const tooLarge = response.bytes > MAX_LIST_BYTES;
+        const ips = response.ok && response.status === 200 && !tooLarge ? parseList(response.body, cfEntries) : [];
+        const status = !response.ok ? response.errorType : response.status !== 200 ? `HTTP ${response.status}` :
+          tooLarge ? "列表过大" : ips.length ? `${ips.length} 个有效地址` : "无有效地址";
+        return { ...source, ips, status };
+      }));
+
+      const seeds = [];
+      const longest = Math.max(...sources.map(({ ips }) => ips.length));
+      for (let index = 0; index < longest; index += 1) {
+        for (const { ips, id } of sources) {
+          if (ips[index]) seeds.push({ ip: ips[index], source: id });
+        }
+      }
+      return { seeds, sources };
+    }
+
+    return { loadCommunitySeeds };
   })();
 
   // --- src/probe.js ---
@@ -3652,12 +3712,16 @@
   // --- src/formatter.js ---
   const _mod_formatter = (function () {
     /**
-     * Concise iOS notifications, detailed Section-26 per-candidate HTML/script logs,
-     * and Host mapping / plugin export UI builders.
+     * Result summaries for Loon's native dialog, iOS notifications, and script logs.
      */
 
     const utils = _mod_utils;
     const mappingManager = _mod_mapping_manager;
+
+    function formatCandidateHeadline(row) {
+      if (!row || row.medianMs == null) return "";
+      return `${row.ip} · ${row.medianMs} ms · ${row.successes}/${row.attempts}`;
+    }
 
     function formatMetricSummary(row) {
       const latText = row.medianMs !== null && row.medianMs !== undefined ? `${row.medianMs}ms` : "N/A";
@@ -3667,8 +3731,9 @@
           ? ` / ${row.throughputMbps} Mbps`
           : "";
       const coloText = row.colo ? ` [${row.colo}]` : "";
+      const sourceText = row.source?.startsWith("bestcf-") ? ` · ${row.source}` : "";
       const maxText = row.maxMs == null ? "" : ` / 最慢成功 ${row.maxMs}ms`;
-      return `${row.ip}${coloText}：中位 ${latText} (${ratePct}, ${row.successes}/${row.attempts})${maxText}${speedText}`;
+      return `${row.ip}${coloText}${sourceText}：中位 ${latText} (${ratePct}, ${row.successes}/${row.attempts})${maxText}${speedText}`;
     }
 
     function formatDurationSec(ms) {
@@ -3720,14 +3785,16 @@
       return lines;
     }
 
+    function buildPreformattedText(text) {
+      return `<pre style="font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0">${utils.escapeHtml(text)}</pre>`;
+    }
+
     function buildDebugHtmlBlock(debugLogs) {
       if (!Array.isArray(debugLogs) || !debugLogs.length) return "";
       return `
         <div style="margin-top:10px">
-          <b>运行明细与审计日志：</b>
-          <pre style="background:#f2f2f7;padding:8px;border-radius:6px;font-size:11px;white-space:pre-wrap;margin:4px 0">${utils.escapeHtml(
-            debugLogs.join("\n")
-          )}</pre>
+          <b>运行明细</b>
+          ${buildPreformattedText(debugLogs.join("\n"))}
         </div>`;
     }
 
@@ -3739,7 +3806,6 @@
         artifacts,
         ranking,
         probeResult,
-        auditLines = [],
         debugLogs = [],
         notes = [],
         mappingStatusText = "已生成待应用",
@@ -3776,66 +3842,55 @@
 
       // Concise iOS lockscreen notification per Section 25 (no giant debug dumps inside banner)
       const notificationBody = [
+        formatCandidateHeadline(selected[0]) || artifacts.ips[0],
         `目标：${artifacts.domains.join(", ")}`,
         `候选：${candidateCount}  复测：${retestedCount}  入选：${artifacts.ips.length}  耗时：${elapsedSec}秒`,
         `探测：${probeBadge} (${ranking.credibility})`,
         `状态：${mappingStatusText}`,
         shortcutUrl ? "点击通知打开快捷指令，插件文本也可从结果页复制" : "点击通知复制结果，或从结果页复制插件文本",
-      ].join("\n");
+      ].filter(Boolean).join("\n");
 
       const rowsHtml = summaryLines
-        .map((line) => `<div style="margin:4px 0;font-family:Menlo,monospace;font-size:12px">${utils.escapeHtml(line)}</div>`)
+        .map((line, index) => `<div style="margin:4px 0">${index === 0 ? `<b>${utils.escapeHtml(line)}</b>` : utils.escapeHtml(line)}</div>`)
         .join("");
 
       const notesHtml = notes.length
-        ? `<div style="margin-top:10px;padding:8px;background:#f5f5f7;border-radius:6px;font-size:12px;color:#555">${notes
+        ? `<div style="margin-top:10px;font-size:13px">${notes
             .map((n) => `<div>• ${utils.escapeHtml(n)}</div>`)
             .join("")}</div>`
         : "";
 
       const currentHtml =
         ranking.currentComparison && ranking.currentComparison.message
-          ? `<div style="margin-top:8px;font-size:12px;color:#007aff"><b>现用对照：</b>${utils.escapeHtml(
+          ? `<div style="margin-top:8px;font-size:13px"><b>现用对照：</b>${utils.escapeHtml(
               ranking.currentComparison.message
             )}</div>`
           : "";
 
-      const badgeColor = ranking.tls443Verified ? "#00a86b" : "#ff9500";
-      const allLogs = [...debugLogs, ...auditLines];
-
       const htmlMessage = `
-      <div style="font-family:-apple-system;padding:14px;line-height:1.5">
-        <div style="font-size:17px;font-weight:700;color:#111">${utils.escapeHtml(title)}</div>
-        <div style="margin-top:4px;font-size:12px;color:${badgeColor}">
+      <div style="font-family:-apple-system;font-size:15px;line-height:1.45;overflow-wrap:anywhere">
+        ${rowsHtml}
+        <div style="margin-top:6px;font-size:13px">
           <b>可信度：${utils.escapeHtml(ranking.credibility)}</b> · 状态：${utils.escapeHtml(mappingStatusText)}
           ${isHistorical ? ` · <span>${utils.escapeHtml(formatAgeText(testedAt))}</span>` : ""}
         </div>
-        <div style="font-size:11px;color:#666;margin-top:2px">${utils.escapeHtml(
+        <div style="font-size:13px;margin-top:2px">${utils.escapeHtml(
           credibilityDescription(ranking.credibility)
         )}</div>
-        <hr style="border:none;border-top:1px solid #e5e5ea;margin:10px 0">
-        <div style="font-size:13px"><b>映射域名：</b>${utils.escapeHtml(artifacts.domains.join(", "))}</div>
-        <div style="font-size:12px;color:#555"><b>测速域名：</b>${utils.escapeHtml(artifacts.probeDomain)} (${utils.escapeHtml(artifacts.probeMethod)})</div>
-        <div style="font-size:12px;color:#555;margin-top:2px">
+        <div style="font-size:13px;margin-top:8px"><b>映射域名：</b>${utils.escapeHtml(artifacts.domains.join(", "))}</div>
+        <div style="font-size:13px"><b>测速域名：</b>${utils.escapeHtml(artifacts.probeDomain)} (${utils.escapeHtml(artifacts.probeMethod)})</div>
+        <div style="font-size:13px;margin-top:2px">
           候选 ${candidateCount} · 复测 ${retestedCount} · 入选 ${artifacts.ips.length} · 耗时 ${elapsedSec}秒
-        </div>
-        <div style="margin-top:10px">
-          <b>优选候选明细：</b>
-          ${rowsHtml}
         </div>
         ${currentHtml}
         <div style="margin-top:10px">
           <b>单条 / [Host] 规则：</b>
-          <pre style="background:#f2f2f7;padding:8px;border-radius:6px;font-size:12px;overflow-x:auto;margin:4px 0">${utils.escapeHtml(
-            artifacts.sectionRule
-          )}</pre>
+          ${buildPreformattedText(artifacts.sectionRule)}
           <b>独立插件文件 (${utils.escapeHtml(mappingManager.HOST_PLUGIN_FILENAME)})：</b>
-          <pre style="background:#f2f2f7;padding:8px;border-radius:6px;font-size:11px;overflow-x:auto;margin:4px 0">${utils.escapeHtml(
-            artifacts.pluginText
-          )}</pre>
+          ${buildPreformattedText(artifacts.pluginText)}
         </div>
         ${notesHtml}
-        ${buildDebugHtmlBlock(allLogs)}
+        ${buildDebugHtmlBlock(debugLogs)}
       </div>`;
 
       return {
@@ -3900,24 +3955,24 @@
     function buildPartialAndEdgeReferenceHtml(partialCandidates, edgeRefs) {
       const blocks = [];
       if (Array.isArray(partialCandidates) && partialCandidates.length) {
-        const items = partialCandidates.slice(0, 6).map(
+        const items = partialCandidates.slice(0, 3).map(
           (r) =>
             `• ${utils.escapeHtml(r.ip)}${r.colo ? ` [${utils.escapeHtml(r.colo)}]` : ""} · ${r.medianMs}ms (${r.successes}/${r.attempts}次，不足3次未正式推荐)`
         );
         blocks.push(`
-          <div style="margin-top:10px;padding:8px;background:#e8f4fd;border-radius:6px;font-size:12px;color:#084298">
-            <b>待复测候选（预算收口未满 3 次有效样本，不覆盖已有有效映射）：</b>
+          <div style="margin-top:10px;font-size:13px">
+            <b>待复测候选</b>
             ${items.map((l) => `<div>${l}</div>`).join("")}
           </div>`);
       }
       if (Array.isArray(edgeRefs) && edgeRefs.length) {
-        const items = edgeRefs.slice(0, 6).map(
+        const items = edgeRefs.slice(0, 3).map(
           (r) =>
-            `• ${utils.escapeHtml(r.ip)}${r.colo ? ` [${utils.escapeHtml(r.colo)}]` : ""} · ${r.firstProbeMs}ms (${utils.escapeHtml(r.firstProbeReason)})`
+            `• ${utils.escapeHtml(r.ip)}${r.colo ? ` [${utils.escapeHtml(r.colo)}]` : ""} · ${utils.escapeHtml(r.firstProbeReason)}`
         );
         blocks.push(`
-          <div style="margin-top:10px;padding:8px;background:#fff8e1;border-radius:6px;font-size:12px;color:#664d03">
-            <b>待验证边缘参考（1003/403/30x，未完成业务 Trace 验证，不写入规则）：</b>
+          <div style="margin-top:10px;font-size:13px">
+            <b>待验证边缘参考</b>
             ${items.map((l) => `<div>${l}</div>`).join("")}
           </div>`);
       }
@@ -3926,8 +3981,11 @@
 
     function buildErrorPayload(title, summary, details = [], debugLogs = [], options = {}) {
       const shortBody = options.compactNotificationBody || [summary, details[0] || ""].filter(Boolean).join("\n");
+      const highlights = (options.highlights || []).map((line, index) => index === 0
+        ? `<div style="margin-bottom:4px"><b>${utils.escapeHtml(line)}</b></div>`
+        : `<div style="margin-bottom:4px">${utils.escapeHtml(line)}</div>`).join("");
       const detailHtml = details.length
-        ? `<div style="margin-top:8px;font-size:12px;color:#555;text-align:left">${details
+        ? `<div style="margin-top:8px;font-size:13px;text-align:left">${details
             .map((d) => `<div>• ${utils.escapeHtml(d)}</div>`)
             .join("")}</div>`
         : "";
@@ -3935,7 +3993,6 @@
         options.partialCandidates,
         options.edgeReferenceCandidates
       );
-      const allLogs = [...(debugLogs || []), ...(options.auditLines || [])];
 
       return {
         notification: {
@@ -3948,12 +4005,12 @@
           title,
           content: summary,
           htmlMessage: `
-          <div style="font-family:-apple-system;padding:16px;line-height:1.5">
-            <div style="font-size:17px;font-weight:700;color:${options.reference ? "#111" : "#ff3b30"}">${utils.escapeHtml(title)}</div>
-            <div style="margin-top:6px;font-size:13px;color:#111">${utils.escapeHtml(summary)}</div>
+          <div style="font-family:-apple-system;font-size:15px;line-height:1.45;overflow-wrap:anywhere">
+            ${highlights}
+            <div style="margin-top:6px">${utils.escapeHtml(summary)}</div>
             ${detailHtml}
             ${extraRefs}
-            ${buildDebugHtmlBlock(allLogs)}
+            ${buildDebugHtmlBlock(debugLogs)}
           </div>`,
         },
       };
@@ -3968,7 +4025,7 @@
       ].join("\n");
 
       const notesHtml = extraNotes.length
-        ? `<div style="margin-top:10px;padding:8px;background:#f5f5f7;border-radius:6px;font-size:12px;color:#555">${extraNotes
+        ? `<div style="margin-top:10px;font-size:13px">${extraNotes
             .map((n) => `<div>• ${utils.escapeHtml(n)}</div>`)
             .join("")}</div>`
         : "";
@@ -3987,14 +4044,13 @@
           title,
           content: `${record.domains.join(",")} -> ${record.ips.join(", ")} [${statusLabel}]`,
           htmlMessage: `
-          <div style="font-family:-apple-system;padding:14px;line-height:1.5">
-            <div style="font-size:17px;font-weight:700;color:#00a86b">${utils.escapeHtml(title)}</div>
-            <div style="font-size:12px;color:#555;margin-top:4px">${utils.escapeHtml(statusLabel)} · ${utils.escapeHtml(record.credibility)}</div>
+          <div style="font-family:-apple-system;font-size:15px;line-height:1.45;overflow-wrap:anywhere">
+            <div>${utils.escapeHtml(statusLabel)} · ${utils.escapeHtml(record.credibility)}</div>
             <div style="margin-top:10px">
               <b>[Host] 规则：</b>
-              <pre style="background:#f2f2f7;padding:8px;border-radius:6px;font-size:12px">${utils.escapeHtml(record.sectionRule)}</pre>
+              ${buildPreformattedText(record.sectionRule)}
               <b>完整映射插件 (${utils.escapeHtml(mappingManager.HOST_PLUGIN_FILENAME)})：</b>
-              <pre style="background:#f2f2f7;padding:8px;border-radius:6px;font-size:11px;white-space:pre-wrap">${utils.escapeHtml(record.pluginText)}</pre>
+              ${buildPreformattedText(record.pluginText)}
             </div>
             ${notesHtml}
           </div>`,
@@ -4003,6 +4059,7 @@
     }
 
     return {
+      formatCandidateHeadline,
       formatMetricSummary,
       formatDurationSec,
       formatAgeText,
@@ -4378,6 +4435,7 @@
     const configMod = _mod_config;
     const runtime = _mod_runtime;
     const candidatePool = _mod_candidate_pool;
+    const communitySeeds = _mod_community_seeds;
     const probe = _mod_probe;
     const scoring = _mod_scoring;
     const history = _mod_history;
@@ -4435,7 +4493,7 @@
         return formatter.buildErrorPayload(
           "历史优选参考", `${domains.join(", ")} · ${saved.credibility}`,
           saved.summaryLines.length ? saved.summaryLines : saved.ips,
-          [], { subtitle: "历史记录待按当前 TLS 443 条件复测", reference: true }
+          [], { subtitle: "历史记录待按当前 TLS 443 条件复测" }
         );
       }
       const artifacts = mappingManager.buildHostMappingArtifacts(domains, saved.ips, {
@@ -4793,6 +4851,7 @@
         const cidrMeta = candidatePool.getEffectiveCidrMeta(env);
         const cfEntries = utils.buildCidrMatcher(cidrMeta.cidrs);
         dbg.add(`CIDR: ${cidrMeta.version} (${cidrMeta.cidrs.length}段, cache=${Boolean(cidrMeta.fromCache)})`);
+        const communityRequest = config.communitySeeds ? communitySeeds.loadCommunitySeeds(cfEntries, env) : null;
 
         let dnsIps = [];
         if (config.dnsLookup) {
@@ -4821,23 +4880,30 @@
         const state = history.loadState(env);
         const historySeeds = config.history ? history.getHistoricalSeeds(state, ctxKey) : [];
 
+        const community = await communityRequest;
         const pool = candidatePool.buildCandidatePool({
           targetCount: config.preset.candidateCount,
           currentIps: config.currentIps,
           customIps: config.customIps,
           dnsIps,
           historySeeds,
+          communitySeeds: community?.seeds,
           cidrMeta,
         });
         dbg.add(`候选池: 总计=${pool.candidates.length} 历史种子=${historySeeds.length} 过滤=${pool.rejected.length}`);
-
-        if (!pool.candidates.length) {
-          return formatter.buildErrorPayload("候选 IP 池为空", "没有可用于测试的官方 Cloudflare IPv4 候选。", [], dbg.list());
+        if (community) {
+          const sources = community.sources.map(({ label, status }) => `${label} ${status}`).join(" · ");
+          const communityNote = `开源候选纳入 ${pool.addedCommunity} 个（${sources}）。`;
+          dbg.add(communityNote);
+          notes.push(communityNote);
         }
 
+        if (!pool.candidates.length) {
+          return formatter.buildErrorPayload("候选 IP 池为空", "没有可用于测试的官方 Cloudflare IPv4 候选。", [], config.debug ? dbg.list() : []);
+        }
         const probeResult = await probe.runStagedProbes(pool.candidates, config, plan, env);
-        for (const sample of probeResult.debugSamples || []) {
-          dbg.add(`样本: ${sample}`);
+        if (config.debug) {
+          for (const sample of probeResult.debugSamples || []) dbg.add(`样本: ${sample}`);
         }
         dbg.add(
           `阶段统计: 方式=${probeResult.activeMethod} 隔离=${probeResult.isolationStatus} 入围=${probeResult.finalistCount || 0} 早停剪枝=${probeResult.earlyPrunedCount || 0} 已发请求=${probeResult.budget.requestsUsed} 应用层正文=${Math.round(probeResult.budget.bytesDownloaded / 1024)}KB 耗时=${probeResult.budget.elapsedMs}ms`
@@ -4854,9 +4920,12 @@
           plan.probeDomain,
           ranking.credibilityTier === "L0" ? (probeResult.activeMethod === "https-node" ? "L2" : "L1") : ranking.credibilityTier
         );
-        const selectedSet = new Set(ranking.selected.map((r) => r.ip));
-        const auditLines = formatter.formatCandidateAuditLines(ranking.allEvaluated, selectedSet, probeResult.activeMethod);
-        auditLines.forEach((line) => console.log(`[CF-Audit] ${line}`));
+        if (config.debug) {
+          const selectedSet = new Set(ranking.selected.map((r) => r.ip));
+          const auditLines = formatter.formatCandidateAuditLines(ranking.allEvaluated, selectedSet, probeResult.activeMethod);
+          auditLines.forEach((line) => console.log(`[CF-Audit] ${line}`));
+        }
+        const debugLogs = () => config.debug ? dbg.list() : [];
 
         if (ranking.currentComparison && ranking.currentComparison.hasCurrent) {
           dbg.add(`基线对照: ${ranking.currentComparison.message}`);
@@ -4895,6 +4964,8 @@
               ? "原生 443 https 节点探测预检未通过"
               : probeResult.preflightReason === "http-node-binding-invalid"
               ? "内联 HTTP 节点 IP 绑定安全检验未通过"
+              : probeResult.preflightReason === "l1-host-unverified-1003"
+              ? "Cloudflare 拒绝了直接 IP 请求（1003）"
               : "HTTP 探测未能验证业务域名路由"
             : probeResult.systemicFailure
             ? "所有探测均超时或无响应，可能当前网络或对应端口受限"
@@ -4912,16 +4983,15 @@
             "Cloudflare IP 优选未达正式门槛",
             reasonTitle,
             [
-              probeResult.preflightAborted ? probeResult.preflightMessage : `已测 ${probeResult.rows.length} 个候选 (${failSummary})。`,
-              "已保留此前最近一次有效历史映射与记录，绝不以低样本或失败结果覆盖。",
+              probeResult.rows.length ? `已测 ${probeResult.rows.length} 个候选 · ${failSummary}` : "候选扫描未启动",
+              probeResult.preflightMessage,
               ...notes,
-            ],
-            dbg.list(),
+            ].filter(Boolean),
+            debugLogs(),
             {
               compactNotificationBody,
               partialCandidates: ranking.partialCandidates,
               edgeReferenceCandidates: probeResult.edgeReferenceCandidates,
-              auditLines,
             }
           );
         }
@@ -4936,8 +5006,7 @@
           const reason = keepCurrent ? comparison.message : probeResult.httpsFallbackNote || (!targetVerified
             ? `已完成 ${plan.probeDomain} 的 ${ranking.tls443Verified ? "TLS 443" : "HTTP 80"} 测量。正式映射需要同一业务域名的固定 IP TLS 443 复测。`
             : "入选候选有探测失败。正式映射要求每个入选 IP 至少连续通过 3 次且本轮全部成功。");
-          const details = [`测量结果 · ${ranking.credibility}`, ...ranking.selected.map(formatter.formatMetricSummary),
-            ...notes.filter((note) => note !== reason)];
+          const details = [ranking.credibility, ...notes.filter((note) => note !== reason)];
           let attach = { clipboard: candidateSummary.selectedIps.join("\n") };
           if (config.trialMapping && !keepCurrent && config.mappingDomains.length === 1 &&
               ranking.selected[0].successes === ranking.selected[0].attempts) {
@@ -4959,11 +5028,11 @@
           }
           mappingManager.recordCandidateAttemptState(env, candidateSummary, now);
           history.recordRunOutcome(env, actualCtxKey, { credibility: ranking.credibility }, ranking.allEvaluated, null, now);
-          return formatter.buildErrorPayload("Cloudflare 候选复测结果", reason, details, dbg.list(), {
+          return formatter.buildErrorPayload("Cloudflare 候选复测结果", reason, details, debugLogs(), {
             subtitle: keepCurrent ? "保留现用映射" : "候选参考",
-            auditLines,
+            highlights: ranking.selected.map(formatter.formatMetricSummary),
+            compactNotificationBody: [formatter.formatCandidateHeadline(ranking.selected[0]), reason].join("\n"),
             attach,
-            reference: true,
           });
         }
 
@@ -4990,7 +5059,7 @@
         );
 
         if (!artifacts.ok) {
-          return formatter.buildErrorPayload("Host 映射生成失败", artifacts.error, [], dbg.list(), { auditLines });
+          return formatter.buildErrorPayload("Host 映射生成失败", artifacts.error, [], debugLogs());
         }
 
         if (ranking.selected.length < config.top) {
@@ -5052,8 +5121,7 @@
           artifacts,
           ranking,
           probeResult,
-          auditLines,
-          debugLogs: config.debug ? dbg.list() : dbg.list().slice(0, 6),
+          debugLogs: debugLogs(),
           notes,
           mappingStatusText,
           shortcutUrl,
@@ -5090,6 +5158,7 @@
         }
 
         if (outcome && outcome.notification) {
+          if (config.action === "optimize") console.log(`[CF-结果] ${outcome.notification.title}\n${outcome.notification.body}`);
           runtime.postNotification(
             outcome.notification.title,
             outcome.notification.subtitle,
