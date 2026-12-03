@@ -1,22 +1,22 @@
 #!name = Loon CF Optimizer
-#!desc = 纯本地轻量级 Cloudflare IPv4 优选工具：通过 Loon DIRECT 直连小规模筛选高可用低延迟 CF 边缘 IP，并生成规范的 [Host] 映射规则。更新网段跟随 Loon 规则，优选测速不经过代理节点。
+#!desc = 纯本地轻量级 Cloudflare IPv4 优选工具：默认通过 Loon 原生内联 HTTP 节点直连候选 IP（实机已验证绕过 Host 改写 1003 且经 192.0.2.1 隔离对照），生成规范的 [Host] 映射规则。更新网段跟随 Loon 规则，不经过用户代理节点。
 #!author = Lee
 #!homepage = https://github.com/cocktai1/Rules
 #!icon = https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Cloudflare.png
 #!system = iOS,iPadOS
 #!loon_version = 3.5.1(983)
-#!date = 2026-12-04 (v2.0.0)
+#!date = 2026-12-04 (v2.0.1)
 #!tag = 工具,网络优化
 
 [Argument]
 domain = input,"",type=string,tag=Host 映射域名,desc=必填：用于生成 [Host] 映射规则的目标域名（已与测速域名解耦）
-probe_domain = input,"cloudflare.com",type=string,tag=测速业务域名,desc=用于探测 Host/SNI 验证的 Cloudflare 域名（默认 cloudflare.com，避免误用节点域名）
-probe_mode = select,"auto","http-direct","https-node",type=string,tag=探测方式,desc=auto=先检测原生443 https节点可行性并回退HTTP 80直连；http-direct=仅HTTP 80 DIRECT；https-node=仅原生443节点(实验)
+probe_domain = input,"cloudflare.com",type=string,tag=测速业务域名,desc=用于探测验证的 Cloudflare 域名（默认 cloudflare.com，避免误用节点域名）
+probe_mode = select,"http-node","http-direct","https-node",type=string,tag=探测方式,desc=http-node=内联HTTP节点80直连(推荐，实测绕过1003且含192.0.2.1隔离)；http-direct=DIRECT直连；https-node=443(实验)
 mode = select,"balanced","quick","deep",type=string,tag=优选模式,desc=quick(24候选)/balanced(48候选)/deep(96候选)
 top = select,3,1,2,5,type=number,tag=保留 IP 数量,desc=最多保留的优选 IP 数量；未达质量门槛时不强行凑满
 history = switch,true,type=boolean,tag=复用历史 IP,desc=将当前网络下历史表现优秀的 IP 纳入本轮对照组
 speed = switch,false,type=boolean,tag=HTTP 下载测速(可选),desc=需配合下方“自定义 HTTP 测速 URL”使用；留空跳过且不伪造 HTTPS 下载测速
-dns_lookup = switch,false,type=boolean,tag=DNS 对照,desc=可选：通过 $dns.query(Build 988+) 将当前解析的 CF IPv4 纳入对照
+dns_lookup = switch,true,type=boolean,tag=DNS 对照,desc=建议开启：通过 $dns.query(Build 988+) 纳入当前解析 IP 与同 /24 邻域共同择优
 host_format = select,"line","section",type=string,tag=复制规则格式,desc=line=单条映射（已有 [Host] 时推荐）/ section=含 [Host] 标题
 use_in_proxy = switch,false,type=boolean,tag=附加 use-in-proxy,desc=默认关闭；仅确认需在代理内应用该 Host 映射时开启
 current_ip = input,"",type=string,tag=当前使用 IP(可填多个),desc=填入正在使用的 CF IP（逗号或空格分隔）参与同轮对照与邻域探索
