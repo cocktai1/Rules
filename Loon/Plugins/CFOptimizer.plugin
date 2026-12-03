@@ -1,31 +1,33 @@
 #!name = Loon CF Optimizer
-#!desc = v1.0.1 · 本地 Cloudflare IP 优选与 Host 规则生成。更新官方 IPv4 网段时按 Loon 规则路由；优选测试强制定向候选 IP。普通模式提供 L1 HTTP 边缘参考；填入节点模板开启 L4 真实代理端到端优选。\n\n使用步骤：\n1. 在下方填写需要生成 Host 映射的域名。\n2. 选择优选模式与保留 IP 数量（默认 3 个）。\n3. 手动运行 Generic 脚本“开始 Cloudflare IP 优选”。\n4. 点击通知复制规则后自行粘贴到 Loon [Host] 配置中；开启“详细日志”可直接在通知中查看排查日志。
+#!desc = 纯本地轻量级 Cloudflare IPv4 优选工具：通过 Loon DIRECT 直连小规模筛选高可用低延迟 CF 边缘 IP，并生成规范的 [Host] 映射规则。更新网段跟随 Loon 规则，优选测速不经过代理节点。
 #!author = Lee
 #!homepage = https://github.com/cocktai1/Rules
 #!icon = https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Cloudflare.png
 #!system = iOS,iPadOS
 #!loon_version = 3.5.1(983)
-#!date = 2026-12-03
+#!date = 2026-12-04 (v2.0.0)
 #!tag = 工具,网络优化
 
 [Argument]
-domain = input,"",type=string,tag=目标域名,desc=必填：需要生成 Host 映射的域名（例如 node.example.com，勿含协议或路径）
+domain = input,"",type=string,tag=Host 映射域名,desc=必填：用于生成 [Host] 映射规则的目标域名（已与测速域名解耦）
+probe_domain = input,"cloudflare.com",type=string,tag=测速业务域名,desc=用于探测 Host/SNI 验证的 Cloudflare 域名（默认 cloudflare.com，避免误用节点域名）
+probe_mode = select,"auto","http-direct","https-node",type=string,tag=探测方式,desc=auto=先检测原生443 https节点可行性并回退HTTP 80直连；http-direct=仅HTTP 80 DIRECT；https-node=仅原生443节点(实验)
 mode = select,"balanced","quick","deep",type=string,tag=优选模式,desc=quick(24候选)/balanced(48候选)/deep(96候选)
 top = select,3,1,2,5,type=number,tag=保留 IP 数量,desc=最多保留的优选 IP 数量；未达质量门槛时不强行凑满
 history = switch,true,type=boolean,tag=复用历史 IP,desc=将当前网络下历史表现优秀的 IP 纳入本轮对照组
-speed = switch,true,type=boolean,tag=吞吐量复测,desc=对优选候选串行执行小流量应用层吞吐测试
-dns_lookup = switch,false,type=boolean,tag=DNS 对照,desc=可选：通过 $dns.query(Build 988+) 将当前解析 IP 纳入对照
+speed = switch,false,type=boolean,tag=HTTP 下载测速(可选),desc=需配合下方“自定义 HTTP 测速 URL”使用；留空跳过且不伪造 HTTPS 下载测速
+dns_lookup = switch,false,type=boolean,tag=DNS 对照,desc=可选：通过 $dns.query(Build 988+) 将当前解析的 CF IPv4 纳入对照
 host_format = select,"line","section",type=string,tag=复制规则格式,desc=line=单条映射（已有 [Host] 时推荐）/ section=含 [Host] 标题
 use_in_proxy = switch,false,type=boolean,tag=附加 use-in-proxy,desc=默认关闭；仅确认需在代理内应用该 Host 映射时开启
-current_ip = input,"",type=string,tag=当前使用 IP(可选),desc=填入正在使用的 CF IP 参与同轮对照，无可靠改善时建议保留
+current_ip = input,"",type=string,tag=当前使用 IP(可填多个),desc=填入正在使用的 CF IP（逗号或空格分隔）参与同轮对照与邻域探索
 custom_ips = input,"",type=string,tag=自定义候选 IP(可选),desc=逗号或空格分隔的自定义 Cloudflare IPv4
-probe_url = input,"",type=string,tag=自定义测速 URL(高级),desc=普通模式留空；高级节点模式下留空则测官方连通与小流量下载端
-node_template = input,"",type=string,tag=节点模板(高级/L4),desc=可选：粘贴单条 Loon 节点配置（仅运行时临时替换地址，不持久化或上报）
-endpoint_role = select,"auto","uplink","downlink","both",type=string,tag=XHTTP 端点角色(高级),desc=针对 XHTTP 独立上下行节点选择优化目标端
-debug = switch,false,type=boolean,tag=详细日志（通知可见）,desc=开启后在系统通知正文与结果详情页中直接显示详细调试日志（HTTP状态、403原因、DNS与候选样本）
+probe_url = input,"",type=string,tag=自定义 HTTP 测速 URL(可选),desc=可选：填写固定 IP 可直接 HTTP 200 访问的 http:// 测试/下载 URL；留空则测 /cdn-cgi/trace
+debug = switch,false,type=boolean,tag=详细日志（通知可见）,desc=开启后在系统通知与详情页输出调试摘要（完整日志在 Loon 脚本日志查看）
 
 [Script]
-generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer.js", {${domain}, ${mode}, ${top}, ${history}, ${speed}, ${dns_lookup}, ${host_format}, ${use_in_proxy}, ${current_ip}, ${custom_ips}, ${probe_url}, ${node_template}, ${endpoint_role}, ${debug}}) with tag="开始 Cloudflare IP 优选", timeout=300, img_url="network.system"
+generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer.js", {${domain}, ${probe_domain}, ${probe_mode}, ${mode}, ${top}, ${history}, ${speed}, ${dns_lookup}, ${host_format}, ${use_in_proxy}, ${current_ip}, ${custom_ips}, ${probe_url}, ${debug}}) with tag="开始 Cloudflare IP 优选", timeout=300, img_url="network.system"
+
+generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer_poc.js", {${domain}, ${probe_domain}, ${current_ip}, ${debug}}) with tag="CF Optimizer · 网络能力诊断", timeout=60, img_url="stethoscope.system"
 
 generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer.js", "view-last") with tag="查看并复制最近优选结果", timeout=30, img_url="doc.text.system"
 
