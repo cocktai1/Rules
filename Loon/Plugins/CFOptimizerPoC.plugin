@@ -1,18 +1,20 @@
 #!name = Loon CF Optimizer PoC
-#!desc = 最小网络能力诊断插件：执行 A–G 对照测试（域名直连 HTTPS/HTTP、IP+正确Host/无Host/错误Host、IP+HTTPS证书校验、内联 HTTP/HTTPS 443+SNI 节点能力检测、$dns.query answers 与 192.0.2.1 负对照）。
+#!desc = Loon 网络能力诊断。执行内联 HTTP/HTTPS 正负对照，或单独运行 Custom JS 会话探针观察 TCP、TLS、响应头和关闭事件。
 #!author = Lee
 #!homepage = https://github.com/cocktai1/Rules
 #!icon = https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Cloudflare.png
 #!system = iOS,iPadOS
 #!loon_version = 3.5.1(983)
-#!date = 2026-12-04 (v2.0.1)
+#!date = 2026-12-04 (v3.1.0)
 #!tag = 工具,测试
 
 [Argument]
+test = select,"network","custom",type=string,tag=诊断任务,desc=network=原生 HTTP/HTTPS 对照，custom=实验性 Custom JS 日志探针
+custom_local = switch,false,type=boolean,tag=加载本地 Custom 脚本,desc=使用已导入的 cf_optimizer_custom_poc.js，远程脚本失效时可用
 domain = input,"cloudflare.com",type=string,tag=测速业务域名,desc=用于 A–G 对照的 Cloudflare 域名（默认 cloudflare.com）
 ip_a = input,"104.16.132.229",type=string,tag=候选 IP A,desc=第一个 Cloudflare IPv4 测试地址
 ip_b = input,"172.64.155.209",type=string,tag=候选 IP B,desc=第二个 Cloudflare IPv4 测试地址
 debug = switch,true,type=boolean,tag=通知显示详细日志,desc=开启后在 PoC 通知正文直接显示 A–G 对照摘要
 
 [Script]
-generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer_poc.js", {${domain}, ${ip_a}, ${ip_b}, ${debug}}) with tag="运行 CF Optimizer · 网络能力诊断", timeout=60, img_url="stethoscope.system"
+generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer_poc.js", {${test}, ${custom_local}, ${domain}, ${ip_a}, ${ip_b}, ${debug}}) with tag="运行 CF Optimizer · 网络能力诊断", timeout=85, img_url="stethoscope.system"
