@@ -4,5 +4,5 @@
 #!icon=https://raw.githubusercontent.com/cocktai1/Rules/main/Loon/Icons/image.png
 
 [Host]
-dns.alidns.com = 223.5.5.5,223.6.6.6
-doh.pub = 1.12.12.12,120.53.53.53
+dns.alidns.com = "223.5.5.5,223.6.6.6"
+doh.pub = "1.12.12.12,120.53.53.53"
