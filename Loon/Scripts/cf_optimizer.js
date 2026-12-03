@@ -2513,6 +2513,7 @@
           ? "http-direct"
           : "http-node";
       let capabilityNote = "";
+      let httpsFallbackNote = "";
       let isolationStatus = activeMethod === "http-direct" ? "direct-host-unverified" : "pending";
 
       if (activeMethod === "https-node" && candidates.length > 0) {
@@ -2527,9 +2528,13 @@
         if (cap.supported) {
           capabilityNote = cap.detail;
           isolationStatus = "indirect-https443-matrix";
+        } else if (cap.positiveFailed && !budget.abortedReason && budget.rateLimitHits === 0) {
+          activeMethod = "http-node";
+          httpsFallbackNote = "HTTPS 443 正对照未通过。本轮改用 HTTP 80 初筛，候选仅供参考。";
+          capabilityNote = `${httpsFallbackNote} ${cap.detail || cap.reason}`;
         } else {
           return {
-            rows: Array.from(candidateStates.values()),
+            rows: [],
             edgeReferenceCandidates: [],
             activeMethod: "https-node",
             isolationStatus: "failed-https-matrix",
@@ -2794,6 +2799,8 @@
 
       if (preflightAborted) {
         throughputNote = preflightMessage;
+      } else if (httpsFallbackNote && config.speed) {
+        throughputNote = "本轮已切换为 HTTP 80 初筛，已跳过下载测速。";
       } else if (!config.speed) {
         throughputNote = "已跳过下载吞吐测试，仅按可信度、成功率、延迟与稳定性择优。";
       } else if (!plan.speedUrl) {
@@ -2837,6 +2844,7 @@
         activeMethod,
         isolationStatus,
         capabilityNote,
+        httpsFallbackNote,
         preflightAborted,
         preflightReason,
         preflightMessage,
@@ -4835,6 +4843,7 @@
           `阶段统计: 方式=${probeResult.activeMethod} 隔离=${probeResult.isolationStatus} 入围=${probeResult.finalistCount || 0} 早停剪枝=${probeResult.earlyPrunedCount || 0} 已发请求=${probeResult.budget.requestsUsed} 应用层正文=${Math.round(probeResult.budget.bytesDownloaded / 1024)}KB 耗时=${probeResult.budget.elapsedMs}ms`
         );
 
+        if (probeResult.httpsFallbackNote) notes.push(probeResult.httpsFallbackNote);
         if (probeResult.throughputNote && !probeResult.preflightAborted) notes.push(probeResult.throughputNote);
         if (probeResult.budget.abortedReason) notes.push(probeResult.budget.abortedReason);
 
@@ -4843,7 +4852,7 @@
           rt.configSummary.networkScope,
           probeResult.activeMethod,
           plan.probeDomain,
-          ranking.credibilityTier === "L0" ? tierHint : ranking.credibilityTier
+          ranking.credibilityTier === "L0" ? (probeResult.activeMethod === "https-node" ? "L2" : "L1") : ranking.credibilityTier
         );
         const selectedSet = new Set(ranking.selected.map((r) => r.ip));
         const auditLines = formatter.formatCandidateAuditLines(ranking.allEvaluated, selectedSet, probeResult.activeMethod);
@@ -4879,7 +4888,7 @@
           );
 
           const failSummary = formatter.summarizeFailures(ranking.allEvaluated);
-          dbg.add(`淘汰汇总: ${failSummary}`);
+          dbg.add(probeResult.rows.length ? `淘汰汇总: ${failSummary}` : "候选扫描未启动");
 
           const reasonTitle = probeResult.preflightAborted
             ? probeResult.preflightReason === "https-node-unsupported"
@@ -4895,7 +4904,7 @@
 
           const compactNotificationBody = [
             `原因：${reasonTitle}`,
-            `候选：${probeResult.rows.length} | 样本不足：<3次(${ranking.partialCandidates.length})`,
+            `已测候选：${probeResult.rows.length} | 样本不足：<3次(${ranking.partialCandidates.length})`,
             `状态：已保留原有合格结果，未生成空规则`,
           ].join("\n");
 
@@ -4924,10 +4933,11 @@
         const publishMapping = targetVerified && complete && !keepCurrent;
 
         if (!publishMapping) {
-          const reason = keepCurrent ? comparison.message : !targetVerified
+          const reason = keepCurrent ? comparison.message : probeResult.httpsFallbackNote || (!targetVerified
             ? `已完成 ${plan.probeDomain} 的 ${ranking.tls443Verified ? "TLS 443" : "HTTP 80"} 测量。正式映射需要同一业务域名的固定 IP TLS 443 复测。`
-            : "入选候选有探测失败。正式映射要求每个入选 IP 至少连续通过 3 次且本轮全部成功。";
-          const details = [`测量结果 · ${ranking.credibility}`, ...ranking.selected.map(formatter.formatMetricSummary), ...notes];
+            : "入选候选有探测失败。正式映射要求每个入选 IP 至少连续通过 3 次且本轮全部成功。");
+          const details = [`测量结果 · ${ranking.credibility}`, ...ranking.selected.map(formatter.formatMetricSummary),
+            ...notes.filter((note) => note !== reason)];
           let attach = { clipboard: candidateSummary.selectedIps.join("\n") };
           if (config.trialMapping && !keepCurrent && config.mappingDomains.length === 1 &&
               ranking.selected[0].successes === ranking.selected[0].attempts) {
