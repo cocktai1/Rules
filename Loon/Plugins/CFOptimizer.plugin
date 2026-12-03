@@ -1,36 +1,44 @@
 #!name = Loon CF Optimizer
-#!desc = 纯本地轻量级 Cloudflare IPv4 优选工具：默认通过 Loon 原生内联 HTTP 节点直连候选 IP（实机已验证绕过 Host 改写 1003 且经 192.0.2.1 隔离对照），生成规范的 [Host] 映射规则。更新网段跟随 Loon 规则，不经过用户代理节点。
+#!desc = iPhone 本地 Cloudflare IPv4 初筛与 Host 映射。默认 HTTP 80 仅列候选，业务域通过固定 IP 的 TLS 443 复测后才生成正式映射。支持手动试用与回滚。
 #!author = Lee
 #!homepage = https://github.com/cocktai1/Rules
 #!icon = https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Cloudflare.png
 #!system = iOS,iPadOS
 #!loon_version = 3.5.1(983)
-#!date = 2026-12-04 (v2.0.1)
+#!date = 2026-12-04 (v3.1.0)
 #!tag = 工具,网络优化
 
 [Argument]
-domain = input,"",type=string,tag=Host 映射域名,desc=必填：用于生成 [Host] 映射规则的目标域名（已与测速域名解耦）
-probe_domain = input,"cloudflare.com",type=string,tag=测速业务域名,desc=用于探测验证的 Cloudflare 域名（默认 cloudflare.com，避免误用节点域名）
-probe_mode = select,"http-node","http-direct","https-node",type=string,tag=探测方式,desc=http-node=内联HTTP节点80直连(推荐，实测绕过1003且含192.0.2.1隔离)；http-direct=DIRECT直连；https-node=443(实验)
+domain = input,"",type=string,tag=Host 映射域名(可多填),desc=必填：用于生成 [Host] 映射规则的目标域名（逗号或空格分隔多个纯域名，已与测速域名解耦）
+probe_domain = input,"cloudflare.com",type=string,tag=测速域名,desc=默认 cloudflare.com 用于初筛。生成正式映射时填写实际业务域名，与 Host 映射域名一致
+probe_mode = select,"http-node","http-direct","https-node",type=string,tag=探测方式,desc=http-node=HTTP 80 初筛；http-direct=IP 直连诊断；https-node=实验性 TLS 443（须通过正负对照）
 mode = select,"balanced","quick","deep",type=string,tag=优选模式,desc=quick(24候选)/balanced(48候选)/deep(96候选)
-top = select,3,1,2,5,type=number,tag=保留 IP 数量,desc=最多保留的优选 IP 数量；未达质量门槛时不强行凑满
-history = switch,true,type=boolean,tag=复用历史 IP,desc=将当前网络下历史表现优秀的 IP 纳入本轮对照组
-speed = switch,false,type=boolean,tag=HTTP 下载测速(可选),desc=需配合下方“自定义 HTTP 测速 URL”使用；留空跳过且不伪造 HTTPS 下载测速
+top = select,1,2,3,5,type=number,tag=候选 IP 数量,desc=默认单 IP，便于确认业务实际连接的地址
+trial_mapping = switch,false,type=boolean,tag=生成单 IP 手动试用规则,desc=可选：将尚未通过业务验证的首选 IP 生成单域名试用规则，仅用于手动对照
+history = switch,true,type=boolean,tag=复用历史 IP,desc=将当前网络与测速域下历史表现优秀的 IP 纳入本轮对照组
+speed = switch,false,type=boolean,tag=HTTP 下载测速(可选),desc=需配合“自定义 HTTP 测速 URL”且响应体不少于 256KB；留空跳过且不伪造 HTTPS 下载测速
 dns_lookup = switch,true,type=boolean,tag=DNS 对照,desc=建议开启：通过 $dns.query(Build 988+) 纳入当前解析 IP 与同 /24 邻域共同择优
-host_format = select,"line","section",type=string,tag=复制规则格式,desc=line=单条映射（已有 [Host] 时推荐）/ section=含 [Host] 标题
-use_in_proxy = switch,false,type=boolean,tag=附加 use-in-proxy,desc=默认关闭；仅确认需在代理内应用该 Host 映射时开启
+host_format = select,"plugin","line","section",type=string,tag=输出映射格式,desc=plugin=独立 CFOptimizerHost.plugin(推荐)/ line=单条映射 / section=含 [Host] 标题
+use_in_proxy = switch,false,type=boolean,tag=附加 use-in-proxy,desc=默认关闭；仅确认需在代理内按单目标应用该 Host 映射时开启
+shortcut_name = input,"",type=string,tag=快捷指令名称(可选),desc=可选：填写用于写入 iCloud Drive/Loon/Plugins/CFOptimizerHost.plugin 的 iOS 快捷指令名；留空仅复制插件与规则
 current_ip = input,"",type=string,tag=当前使用 IP(可填多个),desc=填入正在使用的 CF IP（逗号或空格分隔）参与同轮对照与邻域探索
 custom_ips = input,"",type=string,tag=自定义候选 IP(可选),desc=逗号或空格分隔的自定义 Cloudflare IPv4
 probe_url = input,"",type=string,tag=自定义 HTTP 测速 URL(可选),desc=可选：填写固定 IP 可直接 HTTP 200 访问的 http:// 测试/下载 URL；留空则测 /cdn-cgi/trace
 debug = switch,false,type=boolean,tag=详细日志（通知可见）,desc=开启后在系统通知与详情页输出调试摘要（完整日志在 Loon 脚本日志查看）
 
 [Script]
-generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer.js", {${domain}, ${probe_domain}, ${probe_mode}, ${mode}, ${top}, ${history}, ${speed}, ${dns_lookup}, ${host_format}, ${use_in_proxy}, ${current_ip}, ${custom_ips}, ${probe_url}, ${debug}}) with tag="开始 Cloudflare IP 优选", timeout=300, img_url="network.system"
+generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer.js", {${domain}, ${probe_domain}, ${probe_mode}, ${mode}, ${top}, ${trial_mapping}, ${history}, ${speed}, ${dns_lookup}, ${host_format}, ${use_in_proxy}, ${shortcut_name}, ${current_ip}, ${custom_ips}, ${probe_url}, ${debug}}) with tag="开始 Cloudflare IP 优选", timeout=300, img_url="network.system"
 
-generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer_poc.js", {${domain}, ${probe_domain}, ${current_ip}, ${debug}}) with tag="CF Optimizer · 网络能力诊断", timeout=60, img_url="stethoscope.system"
+generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer.js", "apply-mapping") with tag="导出最近正式 Host 映射", timeout=30, img_url="doc.on.clipboard.system"
 
-generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer.js", "view-last") with tag="查看并复制最近优选结果", timeout=30, img_url="doc.text.system"
+generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer.js", "view-last") with tag="查看最近优选结果", timeout=30, img_url="doc.text.system"
 
-generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer.js", "clear-history") with tag="清除优选历史数据", timeout=30, img_url="trash.system"
+generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer.js", "rollback-mapping") with tag="恢复上一份 Host 映射", timeout=30, img_url="arrow.uturn.backward.system"
+
+generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer.js", "confirm-mapping") with tag="确认映射已生效", timeout=30, img_url="checkmark.shield.system"
+
+generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer_poc.js", {${domain}, ${probe_domain}, ${current_ip}, ${debug}}) with tag="CF Optimizer · 网络能力诊断", timeout=85, img_url="stethoscope.system"
 
 generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer.js", "update-cidrs") with tag="更新官方 IPv4 网段", timeout=30, img_url="arrow.clockwise.system"
+
+generic then script("https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer.js", "clear-history") with tag="清除本项目缓存", timeout=30, img_url="trash.system"
