@@ -1951,30 +1951,41 @@
       return parts.join(" | ");
     }
 
-    function diagnoseHostAndTlsBehavior(caseC, caseD, caseE, caseG1, caseG2, caseG3) {
+    function diagnoseHostAndTlsBehavior(caseC, caseD, caseE, caseG1, caseG1Neg, caseG2, caseG2Empty, caseG3) {
       const is1003 = (c) => c.status === 403 && /1003|direct ip/i.test(c.snippet || "");
       const parts = [];
 
-      if (caseG2 && (caseG2.status === 200 || caseG2.status === 204 || caseG2.status === 301 || caseG2.status === 308) && caseG3 && !caseG3.ok) {
-        parts.push("原生443 https 节点验证可用(SNI+证书校验有效)");
-      } else if (caseG2 && caseG2.ok && (caseG2.server || caseG2.cfRay)) {
-        parts.push(`原生443 https 节点返回 HTTP ${caseG2.status} (${caseG2.cfRay || caseG2.server})`);
+      if (caseG1 && caseG1.ok && !is1003(caseG1)) {
+        if (caseG1Neg && !caseG1Neg.ok) {
+          parts.push(`内联http节点真实绑定IP生效(HTTP ${caseG1.status}, Neg已拦截)`);
+        } else if (caseG1Neg && caseG1Neg.ok) {
+          parts.push(`⚠️内联http节点对192.0.2.1仍通，怀疑被忽略回退DNS`);
+        }
+      }
+
+      const bestHttps =
+        caseG2 && (caseG2.status === 200 || caseG2.status === 204 || caseG2.status === 301 || caseG2.status === 308)
+          ? caseG2
+          : caseG2Empty && (caseG2Empty.status === 200 || caseG2Empty.status === 204 || caseG2Empty.status === 301 || caseG2Empty.status === 308)
+          ? caseG2Empty
+          : null;
+
+      if (bestHttps && caseG3 && !caseG3.ok) {
+        parts.push("原生443 https节点验证可用(SNI+证书校验有效)");
+      } else if (caseG2Empty && caseG2Empty.ok) {
+        parts.push(`带空凭据https节点返回HTTP ${caseG2Empty.status}`);
       } else if (caseG2) {
-        parts.push(`原生443 https 节点受限(${caseG2.errorType || caseG2.status})`);
+        parts.push(`原生443 https受限(G2:${caseG2.errorType || caseG2.status}/G2e:${caseG2Empty ? caseG2Empty.errorType || caseG2Empty.status : "-"})`);
       }
 
       if (caseC.ok && !caseE.ok && is1003(caseE)) {
-        parts.push("DIRECT Host 头透传正常");
+        parts.push("DIRECT Host头透传正常");
       } else if (is1003(caseC) && is1003(caseD) && is1003(caseE)) {
-        if (caseG1 && caseG1.ok && !is1003(caseG1)) {
-          parts.push(`DIRECT http://<IP> 返回1003，但内联 http 节点可通 (HTTP ${caseG1.status})`);
-        } else {
-          parts.push("C(正确Host)/D(无Host)/E(错误Host)均返回 CF 1003：客户端 http://<IP> 未透传 Host 或测试域未开启 CF 代理");
-        }
+        parts.push("DIRECT http://<IP> Host头未透传(1003)");
       } else if (caseC.status === 403 && caseC.cfRay) {
-        parts.push(`C 返回 HTTP 403 (${caseC.snippet || "CF拦截"})`);
+        parts.push(`C 返回 HTTP 403`);
       } else if (!caseC.ok) {
-        parts.push(`C(port 80) 不可达 (${caseC.errorType || "network"})`);
+        parts.push(`C 不可达(${caseC.errorType || "network"})`);
       }
 
       return parts.join("；") || "请结合 A–G 各行响应核对网络能力。";
@@ -2049,23 +2060,53 @@
         env
       );
 
-      // Native inline HTTP/HTTPS proxy node diagnostics (zero user node / zero credentials)
+      // Native inline HTTP/HTTPS proxy node diagnostics & strict negative isolation controls
       const caseG1 = await runHttpDiagCase(
         `G1:HTTP节点80(${ipA})`,
         `http://${probeDomain}/cdn-cgi/trace`,
         { node: probe.buildInlineHttpNode(ipA), headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
         env
       );
-      const caseG2 = await runHttpDiagCase(
-        `G2:HTTPS节点443+SNI(${ipA})`,
+      const caseG1IpB = await runHttpDiagCase(
+        `G1b:HTTP节点80(${ipB})`,
         `http://${probeDomain}/cdn-cgi/trace`,
-        { node: probe.buildInlineHttpsNode(ipA, probeDomain), headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        { node: probe.buildInlineHttpNode(ipB), timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const caseG1Neg = await runHttpDiagCase(
+        `G1-Neg:HTTP节点(${NEGATIVE_CONTROL_IP})`,
+        `http://${probeDomain}/cdn-cgi/trace`,
+        { node: probe.buildInlineHttpNode(NEGATIVE_CONTROL_IP), timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const caseG1NamedNeg = await runHttpDiagCase(
+        `G1-NamedNeg:命名HTTP(${NEGATIVE_CONTROL_IP})`,
+        `http://${probeDomain}/cdn-cgi/trace`,
+        { node: `DiagHttp = ${probe.buildInlineHttpNode(NEGATIVE_CONTROL_IP)}`, timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const caseG2 = await runHttpDiagCase(
+        `G2:HTTPS节点(${ipA})`,
+        `http://${probeDomain}/cdn-cgi/trace`,
+        { node: probe.buildInlineHttpsNode(ipA, probeDomain), timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const caseG2Empty = await runHttpDiagCase(
+        `G2e:HTTPS节点空凭据(${ipA})`,
+        `http://${probeDomain}/cdn-cgi/trace`,
+        { node: `https, ${ipA}, 443, "", "", sni=${probeDomain}, skip-cert-verify=false`, timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const caseG2Min = await runHttpDiagCase(
+        `G2m:HTTPS精简3参(${ipA})`,
+        `http://${probeDomain}/cdn-cgi/trace`,
+        { node: `https, ${ipA}, 443`, timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
         env
       );
       const caseG3 = await runHttpDiagCase(
         `G3:HTTPS节点错SNI负对照`,
         `http://${probeDomain}/cdn-cgi/trace`,
-        { node: probe.buildInlineHttpsNode(ipA, "invalid-cf-sni.invalid"), headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        { node: probe.buildInlineHttpsNode(ipA, "invalid-cf-sni.invalid"), timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
         env
       );
 
@@ -2082,7 +2123,7 @@
         env
       );
 
-      const hostConclusion = diagnoseHostAndTlsBehavior(caseC, caseD, caseE, caseG1, caseG2, caseG3);
+      const hostConclusion = diagnoseHostAndTlsBehavior(caseC, caseD, caseE, caseG1, caseG1Neg, caseG2, caseG2Empty, caseG3);
       const negPassed = !negCtrl.ok;
 
       const lines = [
@@ -2098,7 +2139,12 @@
         summarizeCaseLine(caseE),
         summarizeCaseLine(caseF),
         summarizeCaseLine(caseG1),
+        summarizeCaseLine(caseG1IpB),
+        summarizeCaseLine(caseG1Neg),
+        summarizeCaseLine(caseG1NamedNeg),
         summarizeCaseLine(caseG2),
+        summarizeCaseLine(caseG2Empty),
+        summarizeCaseLine(caseG2Min),
         summarizeCaseLine(caseG3),
         summarizeCaseLine(caseB2),
         `[Neg:${NEGATIVE_CONTROL_IP}] ${negPassed ? "预期失败(" + negCtrl.errorType + ")" : "⚠️意外连通，可能存在上游透明代理"}`,
@@ -2109,9 +2155,10 @@
       const notifyBody = [
         `测速域: ${probeDomain} | Neg: ${negPassed ? "正常拦截" : "意外连通"}`,
         `DNS: ${dnsResult.status}${dnsResult.addresses.length ? " (" + dnsResult.addresses.join(",") + ")" : ""}`,
-        `C(正Host): ${caseC.ok ? "HTTP " + caseC.status : caseC.status || caseC.errorType} | D(无Host): ${caseD.status || caseD.errorType} | E(错Host): ${caseE.status || caseE.errorType}`,
-        `G2(443原生节点): ${caseG2.ok ? "HTTP " + caseG2.status : caseG2.status || caseG2.errorType} | G3(错SNI): ${caseG3.ok ? "⚠️未拦截" : "拦截(" + caseG3.errorType + ")"}`,
-        `F(HTTPS直连IP): ${caseF.ok ? "意外通过" : "预期失败(" + (caseF.errorType || caseF.status) + ")"}`,
+        `C/D/E(http://<IP>): ${caseC.status || caseC.errorType} / ${caseD.status || caseD.errorType} / ${caseE.status || caseE.errorType}`,
+        `G1(http节点 ipA/ipB/Neg): ${caseG1.ok ? "HTTP " + caseG1.status : caseG1.errorType} / ${caseG1IpB.ok ? "HTTP " + caseG1IpB.status : caseG1IpB.errorType} / ${caseG1Neg.ok ? "⚠️通(" + caseG1Neg.status + ")" : caseG1Neg.errorType}`,
+        `G2/G2e/G2m(https节点): ${caseG2.status || caseG2.errorType} / ${caseG2Empty.status || caseG2Empty.errorType} / ${caseG2Min.status || caseG2Min.errorType}`,
+        `G3(错SNI): ${caseG3.ok ? "⚠️未拦" : caseG3.errorType} | F(直连TLS): ${caseF.errorType || caseF.status}`,
         hostConclusion,
       ]
         .filter(Boolean)
@@ -2132,7 +2179,7 @@
         storeOk,
         dnsResult,
         cidrRuleCheck,
-        cases: { caseA, caseB, caseC, caseD, caseE, caseF, caseG1, caseG2, caseG3, direct1111, caseB2, negCtrl },
+        cases: { caseA, caseB, caseC, caseD, caseE, caseF, caseG1, caseG1IpB, caseG1Neg, caseG1NamedNeg, caseG2, caseG2Empty, caseG2Min, caseG3, direct1111, caseB2, negCtrl },
         negPassed,
         hostConclusion,
         lines,
