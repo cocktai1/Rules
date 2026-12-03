@@ -6,6 +6,42 @@
 (function (root) {
   "use strict";
 
+  // --- src/data/cloudflare-ipv4.js ---
+  const _mod_cloudflare_ipv4 = (function () {
+    /**
+     * Verified Cloudflare official IPv4 CIDR snapshot.
+     * Source: https://www.cloudflare.com/ips-v4
+     * Never expands CIDRs into memory; consumed via integer subnet math.
+     */
+
+    const SNAPSHOT_META = {
+      source: "https://www.cloudflare.com/ips-v4",
+      fetchedAt: "2026-12-03",
+      version: "2026.12.03-1",
+      cidrs: [
+        "173.245.48.0/20",
+        "103.21.244.0/22",
+        "103.22.200.0/22",
+        "103.31.4.0/22",
+        "141.101.64.0/18",
+        "108.162.192.0/18",
+        "190.93.240.0/20",
+        "188.114.96.0/20",
+        "197.234.240.0/22",
+        "198.41.128.0/17",
+        "162.158.0.0/15",
+        "104.16.0.0/13",
+        "104.24.0.0/14",
+        "172.64.0.0/13",
+        "131.0.72.0/22",
+      ],
+    };
+
+    return {
+      SNAPSHOT_META,
+    };
+  })();
+
   // --- src/utils.js ---
   const _mod_utils = (function () {
     /**
@@ -147,6 +183,36 @@
       return text;
     }
 
+    /**
+     * Parse comma/whitespace/newline separated domain list without wildcards or duplicates.
+     */
+    function parseDomainList(rawText, maxDomains = 10) {
+      const text = typeof rawText === "string" ? rawText.trim() : "";
+      if (!text) return { tokens: [], validDomains: [], invalidTokens: [], truncatedCount: 0 };
+      const rawTokens = text.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+      const validDomains = [];
+      const invalidTokens = [];
+      const seen = new Set();
+      for (const token of rawTokens) {
+        const clean = normalizeDomain(token);
+        if (!clean) {
+          if (!invalidTokens.includes(token)) invalidTokens.push(token);
+          continue;
+        }
+        if (!seen.has(clean)) {
+          seen.add(clean);
+          validDomains.push(clean);
+        }
+      }
+      const limited = validDomains.slice(0, maxDomains);
+      return {
+        tokens: rawTokens,
+        validDomains: limited,
+        invalidTokens,
+        truncatedCount: Math.max(0, validDomains.length - limited.length),
+      };
+    }
+
     function escapeHtml(value) {
       return String(value === undefined || value === null ? "" : value)
         .replace(/&/g, "&amp;")
@@ -241,6 +307,7 @@
       isValidCloudflareIPv4,
       subnet24Of,
       normalizeDomain,
+      parseDomainList,
       normalizeProbeUrl,
       escapeHtml,
       shuffle,
@@ -255,14 +322,24 @@
   const _mod_config = (function () {
     /**
      * Argument normalization and optimization mode presets.
-     * Decouples Host mappingDomain from probeDomain; zero proxy-node or credential inputs.
+     * Supports multi-domain Host mapping input cleanly decoupled from probeDomain.
      */
 
     const utils = _mod_utils;
 
     const DEFAULT_PROBE_DOMAIN = "cloudflare.com";
-    const VALID_ACTIONS = new Set(["optimize", "diagnose", "view-last", "clear-history", "update-cidrs"]);
+    const VALID_ACTIONS = new Set([
+      "optimize",
+      "apply-mapping",
+      "confirm-mapping",
+      "rollback-mapping",
+      "view-last",
+      "clear-history",
+      "update-cidrs",
+      "diagnose",
+    ]);
     const VALID_PROBE_MODES = new Set(["http-node", "http-direct", "https-node"]);
+    const VALID_HOST_FORMATS = new Set(["line", "section", "plugin"]);
 
     const MODE_PRESETS = {
       quick: {
@@ -403,11 +480,20 @@
       return m ? utils.normalizeDomain(m[1]) : "";
     }
 
+    function sanitizeShortcutName(raw) {
+      const text = cleanText(raw, "");
+      if (!text) return "";
+      if (/[\r\n]/.test(text)) return "";
+      return text.slice(0, 64);
+    }
+
     function parseConfig(rawArg) {
       const { action, fields } = normalizeRawArgument(rawArg);
 
       const rawDomain = cleanText(fields.domain, "");
-      const mappingDomain = utils.normalizeDomain(rawDomain);
+      const domainList = utils.parseDomainList(rawDomain, 10);
+      const mappingDomains = domainList.validDomains;
+      const mappingDomain = mappingDomains[0] || "";
 
       const rawProbeDomain = cleanText(fields.probe_domain, "");
       const parsedProbeDomain = utils.normalizeDomain(rawProbeDomain);
@@ -421,12 +507,16 @@
       const mode = Object.prototype.hasOwnProperty.call(MODE_PRESETS, requestedMode) ? requestedMode : "balanced";
       const preset = MODE_PRESETS[mode];
 
-      const top = utils.boundedInt(cleanText(fields.top, "3"), 3, 1, 5);
+      const top = utils.boundedInt(cleanText(fields.top, "1"), 1, 1, 5);
+      const trialMapping = utils.parseBool(fields.trial_mapping, false);
       const history = utils.parseBool(isPlaceholder(fields.history) ? true : fields.history, true);
       const speed = utils.parseBool(isPlaceholder(fields.speed) ? false : fields.speed, false);
       const dnsLookup = utils.parseBool(isPlaceholder(fields.dns_lookup) ? true : fields.dns_lookup, true);
-      const hostFormat = cleanText(fields.host_format, "line").toLowerCase() === "section" ? "section" : "line";
+
+      const rawHostFormat = cleanText(fields.host_format, "plugin").toLowerCase();
+      const hostFormat = VALID_HOST_FORMATS.has(rawHostFormat) ? rawHostFormat : "plugin";
       const useInProxy = utils.parseBool(isPlaceholder(fields.use_in_proxy) ? false : fields.use_in_proxy, false);
+      const shortcutName = sanitizeShortcutName(fields.shortcut_name);
 
       const rawDebug = fields.verbose_log !== undefined ? fields.verbose_log : fields.debug;
       const debug = utils.parseBool(isPlaceholder(rawDebug) ? false : rawDebug, false);
@@ -443,7 +533,6 @@
       const probeUrlInvalid = Boolean(probeUrlRaw && !probeUrlNormalized);
       const probeUrlHost = probeUrl ? extractUrlHost(probeUrl) : "";
 
-      // Explicitly decoupled: probeDomain NEVER defaults to user's Host mappingDomain.
       const effectiveProbeDomain = parsedProbeDomain || probeUrlHost || DEFAULT_PROBE_DOMAIN;
 
       return {
@@ -451,6 +540,9 @@
         rawDomain,
         domain: mappingDomain,
         mappingDomain,
+        mappingDomains,
+        invalidDomains: domainList.invalidTokens,
+        truncatedDomainCount: domainList.truncatedCount,
         rawProbeDomain,
         probeDomain: effectiveProbeDomain,
         explicitProbeDomain: parsedProbeDomain,
@@ -459,11 +551,13 @@
         mode,
         preset,
         top,
+        trialMapping,
         history,
         speed,
         dnsLookup,
         hostFormat,
         useInProxy,
+        shortcutName,
         debug,
         currentIpRaw: cleanText(fields.current_ip, ""),
         currentIps: currentIpsParsed.validIps,
@@ -484,10 +578,12 @@
       MODE_PRESETS,
       VALID_ACTIONS,
       VALID_PROBE_MODES,
+      VALID_HOST_FORMATS,
       isPlaceholder,
       cleanText,
       parseIpList,
       extractUrlHost,
+      sanitizeShortcutName,
       parseConfig,
     };
   })();
@@ -496,7 +592,7 @@
   const _mod_runtime = (function () {
     /**
      * Loon Script API adapter, runtime capability detection, safe HTTP & DNS wrappers,
-     * single-settlement guards, strict TLS safety defaults, and persistent-store locking.
+     * single-settlement guards, timer compatibility, strict TLS safety defaults, and locking.
      */
 
     const utils = _mod_utils;
@@ -513,6 +609,27 @@
         h = Math.imul(h, 16777619);
       }
       return (h >>> 0).toString(36);
+    }
+
+    function safeSetTimeout(fn, delayMs, env) {
+      const g = env || globalThis;
+      const setter = typeof g.setTimeout === "function" ? g.setTimeout : typeof setTimeout === "function" ? setTimeout : null;
+      if (!setter) return null;
+      try {
+        return setter(fn, delayMs);
+      } catch (error) {
+        return null;
+      }
+    }
+
+    function safeClearTimeout(timerId, env) {
+      if (timerId === null || timerId === undefined) return;
+      const g = env || globalThis;
+      const clearer = typeof g.clearTimeout === "function" ? g.clearTimeout : typeof clearTimeout === "function" ? clearTimeout : null;
+      if (!clearer) return;
+      try {
+        clearer(timerId);
+      } catch (error) {}
     }
 
     function parseLoonInfo(loonString) {
@@ -533,7 +650,8 @@
         available: false,
         runningModel: null,
         runningModelLabel: "未知",
-        networkScope: "default",
+        networkScope: "unknown_network",
+        networkLabel: "未知网络环境",
         hasWifiSsid: false,
       };
       try {
@@ -552,8 +670,10 @@
         if (typeof parsed.ssid === "string" && parsed.ssid.trim()) {
           summary.hasWifiSsid = true;
           summary.networkScope = `wifi_${fnv1aHash(parsed.ssid.trim())}`;
+          summary.networkLabel = `Wi-Fi (${summary.networkScope})`;
         } else if (summary.runningModel !== null) {
-          summary.networkScope = "nonwifi";
+          summary.networkScope = `unknown_m${summary.runningModel}`;
+          summary.networkLabel = `未知具体网络(无SSID/${summary.runningModelLabel})`;
         }
       } catch (error) {}
       return summary;
@@ -572,6 +692,8 @@
         ),
         hasNotification: Boolean(g.$notification && typeof g.$notification.post === "function"),
         hasDnsQuery: Boolean(g.$dns && typeof g.$dns.query === "function"),
+        hasClearTimeout:
+          env && env !== globalThis ? typeof g.clearTimeout === "function" : typeof clearTimeout === "function",
         hasDone: typeof g.$done === "function",
         loonInfo,
         configSummary,
@@ -596,6 +718,28 @@
         return Boolean(g.$persistentStore.write(String(value), key));
       } catch (error) {
         return false;
+      }
+    }
+
+    /**
+     * Delete a single $persistentStore key per official Loon Script API ($persistentStore.write(undefined, key)).
+     * Never calls $persistentStore.remove() which wipes ALL scripts' stored keys.
+     */
+    function safeStoreDelete(key, env) {
+      const g = env || globalThis;
+      try {
+        if (!g.$persistentStore || typeof g.$persistentStore.write !== "function") return false;
+        const res = g.$persistentStore.write(undefined, key);
+        if (res === false) {
+          return Boolean(g.$persistentStore.write(null, key));
+        }
+        return true;
+      } catch (error) {
+        try {
+          return Boolean(g.$persistentStore.write(null, key));
+        } catch (e2) {
+          return false;
+        }
       }
     }
 
@@ -636,10 +780,10 @@
       try {
         const current = JSON.parse(safeStoreRead(LOCK_KEY, env) || "null");
         if (current && current.token === lock.token) {
-          safeStoreWrite("", LOCK_KEY, env);
+          safeStoreDelete(LOCK_KEY, env);
         }
       } catch (error) {
-        safeStoreWrite("", LOCK_KEY, env);
+        safeStoreDelete(LOCK_KEY, env);
       }
     }
 
@@ -667,9 +811,6 @@
       return 0;
     }
 
-    /**
-     * Redact UUIDs or long credential-like tokens from diagnostic strings.
-     */
     function redactSensitiveText(text) {
       return String(text || "")
         .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "[UUID]")
@@ -677,11 +818,11 @@
     }
 
     /**
-     * Execute an HTTP request via Loon $httpClient with strict security defaults:
-     * - insecure: false (Loon defaults insecure to true, so this MUST be explicit!)
-     * - auto-redirect: false (prevents DNS/IP cross-pollution)
-     * - auto-cookie: false (stateless candidate probes)
-     * - Single-settlement guard + JS timeout watchdog + immediate memory release
+     * Execute an HTTP request via Loon $httpClient with strict security defaults & safe timers:
+     * - insecure: false (explicit override over Loon's default true)
+     * - auto-redirect: false
+     * - auto-cookie: false
+     * - settled guard protects against double callbacks even if clearTimeout is absent
      */
     function httpRequest(method, options, env, config = {}) {
       const g = env || globalThis;
@@ -717,20 +858,24 @@
         let settled = false;
         const startedAt = Date.now();
 
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          resolve({
-            ok: false,
-            errorType: "timeout",
-            errorMessage: `请求超时 (${timeoutMs}ms)`,
-            status: 0,
-            headers: {},
-            body: "",
-            bytes: 0,
-            latencyMs: Date.now() - startedAt,
-          });
-        }, timeoutMs + 350);
+        const timer = safeSetTimeout(
+          () => {
+            if (settled) return;
+            settled = true;
+            resolve({
+              ok: false,
+              errorType: "timeout",
+              errorMessage: `请求超时 (${timeoutMs}ms)`,
+              status: 0,
+              headers: {},
+              body: "",
+              bytes: 0,
+              latencyMs: Date.now() - startedAt,
+            });
+          },
+          timeoutMs + 350,
+          env
+        );
 
         try {
           client[m](reqOptions, (error, response, data) => {
@@ -739,7 +884,7 @@
               return;
             }
             settled = true;
-            clearTimeout(timer);
+            safeClearTimeout(timer, env);
             const latencyMs = Math.max(1, Date.now() - startedAt);
             const bytes = getDataByteLength(data);
             const status = response ? Number(response.status ?? response.statusCode) || 0 : 0;
@@ -780,7 +925,7 @@
         } catch (err) {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          safeClearTimeout(timer, env);
           resolve({
             ok: false,
             errorType: classifyHttpError(err),
@@ -795,10 +940,6 @@
       });
     }
 
-    /**
-     * Parse official Loon $dns.query result:
-     * { domain, protocol, server, fromCache, answers: [{ name, type, value, ttl }, ...] }
-     */
     function extractDnsRecords(result) {
       const ipv4s = [];
       const ipv6s = [];
@@ -836,9 +977,6 @@
       };
     }
 
-    /**
-     * Query Loon's native $dns.query (Build >= 988) using strict object options.
-     */
     function dnsQuery(domain, env, timeoutMs = 3000) {
       const g = env || globalThis;
       return new Promise((resolve) => {
@@ -861,23 +999,27 @@
 
         const boundedTimeout = utils.boundedInt(timeoutMs, 3000, 500, 10000);
         let settled = false;
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          resolve({
-            ok: false,
-            status: "timeout",
-            reason: "dns-timeout",
-            rawError: "JS_WATCHDOG_TIMEOUT",
-            addresses: [],
-            ipv6Count: 0,
-            cnames: [],
-            fromCache: false,
-            server: "",
-            protocol: "",
-            totalAnswers: 0,
-          });
-        }, boundedTimeout + 250);
+        const timer = safeSetTimeout(
+          () => {
+            if (settled) return;
+            settled = true;
+            resolve({
+              ok: false,
+              status: "timeout",
+              reason: "dns-timeout",
+              rawError: "JS_WATCHDOG_TIMEOUT",
+              addresses: [],
+              ipv6Count: 0,
+              cnames: [],
+              fromCache: false,
+              server: "",
+              protocol: "",
+              totalAnswers: 0,
+            });
+          },
+          boundedTimeout + 250,
+          env
+        );
 
         try {
           g.$dns.query(
@@ -889,7 +1031,7 @@
             (error, result) => {
               if (settled) return;
               settled = true;
-              clearTimeout(timer);
+              safeClearTimeout(timer, env);
 
               if (error) {
                 const rawError = redactSensitiveText(error && error.message ? error.message : error);
@@ -946,7 +1088,7 @@
         } catch (err) {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          safeClearTimeout(timer, env);
           const rawError = redactSensitiveText(err && err.message ? err.message : err);
           resolve({
             ok: false,
@@ -998,11 +1140,14 @@
       LOCK_KEY,
       DEBUG_PREF_KEY,
       fnv1aHash,
+      safeSetTimeout,
+      safeClearTimeout,
       parseLoonInfo,
       readSafeConfigSummary,
       detectRuntime,
       safeStoreRead,
       safeStoreWrite,
+      safeStoreDelete,
       saveDebugPref,
       readDebugPref,
       acquireRunLock,
@@ -1021,20 +1166,16 @@
   const _mod_probe = (function () {
     /**
      * Multi-stage DIRECT-only network prober for Loon CF Optimizer.
-     * Zero user proxy node credentials; supports:
-     * - Experimental native 443 TLS+SNI+cert-verified probing via inline Loon `https` node
-     * - Standard DIRECT HTTP port 80 edge probing (fallback or explicit http-direct)
-     * - Preflight early-abort on 1003 / WAF / TLS mismatch
-     * - Shuffled multi-round stability checks with exact 2/3 early pruning
-     * - Optional serial HTTP download verification (>= 95% payload completeness)
+     * Strict response validation, negative isolation matrices, minimum sample enforcement,
+     * and honest HTTP/HTTPS protocol separation.
      */
 
     const utils = _mod_utils;
     const runtime = _mod_runtime;
 
     const DEFAULT_PROBE_DOMAIN = "cloudflare.com";
-    const DEFAULT_SPEED_HOST = "speed.cloudflare.com";
     const NEGATIVE_CONTROL_IP = "192.0.2.1";
+    const MIN_THROUGHPUT_BYTES = 256 * 1024;
     const DEFAULT_SAFARI_UA =
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
 
@@ -1111,6 +1252,10 @@
       return m ? m[1] : "";
     }
 
+    function isValidIataColo(code) {
+      return /^[A-Z]{3}$/.test(String(code || "").trim());
+    }
+
     function parseCloudflareTrace(bodyText) {
       const text = String(bodyText || "");
       if (!text || text.length > 8192) return null;
@@ -1124,10 +1269,11 @@
       }
       if (!fields.colo && !fields.fl && !fields.visit_scheme) return null;
       return {
-        colo: fields.colo || "",
+        fl: fields.fl || "",
+        h: fields.h || "",
+        colo: (fields.colo || "").toUpperCase(),
         ip: fields.ip || "",
         visitScheme: fields.visit_scheme || "",
-        hostField: fields.h || "",
       };
     }
 
@@ -1149,16 +1295,21 @@
         .slice(0, maxLen);
     }
 
-    /**
-     * Inline credential-free HTTPS proxy descriptor using Loon's documented `https` node syntax.
-     * Always keeps skip-cert-verify=false to enforce strict TLS + SNI verification.
-     */
     function buildInlineHttpsNode(ip, sni) {
       return `https, ${ip}, 443, sni=${sni}, skip-cert-verify=false`;
     }
 
     function buildInlineHttpNode(ip) {
       return `http, ${ip}, 80`;
+    }
+
+    function isTransportControlFailure(res) {
+      return res && !res.ok && !res.status && (res.errorType === "timeout" ||
+        (res.errorType === "network" && /unreachable|refused|no route to host/i.test(res.errorMessage)));
+    }
+
+    function isCertificateControlFailure(res) {
+      return !res.ok && !res.status && res.errorType === "tls" && /cert|x509|trust|hostname mismatch|证书/i.test(res.errorMessage);
     }
 
     function parseUrlPath(urlText) {
@@ -1172,19 +1323,27 @@
     }
 
     /**
-     * Evaluate Cloudflare edge HTTP / HTTPS-node response with strict no-relaxation criteria.
+     * Strictly evaluate Cloudflare probe response.
+     * - Default `/cdn-cgi/trace`: requires HTTP 200, valid Trace body, valid 3-letter colo,
+     *   and Trace `h` field matching expected probeDomain.
+     * - HTTP 204: ONLY accepted when probe plan explicitly targets a `generate_204` endpoint.
+     * - HTTP 30x: classified as limited edge reachability only (not promoted as verified pass).
+     * - CF 1003 / WAF 403: treated as unverified edge reference, never failure-blind or pass.
      */
-    function evaluateEdgeResponse(res, probeDomain, methodMode = "http-direct") {
+    function evaluateEdgeResponse(res, probeDomain, methodMode = "http-node", endpointMeta = {}) {
       const isHttpsNode = methodMode === "https-node";
+      const isCustom204 = Boolean(endpointMeta.isGenerate204);
       const base = {
         ok: false,
         httpReachable: false,
         cloudflareEdgeObserved: false,
         hostRoutingVerified: false,
         httpsVerified: false,
+        redirectObserved: false,
         reason: "",
         colo: "",
         cfRay: "",
+        traceHost: "",
         hint: "",
       };
 
@@ -1208,7 +1367,7 @@
           cloudflareEdgeObserved: hasCfHeader,
           reason: "rate-limited",
           cfRay,
-          colo: rayColo,
+          colo: isValidIataColo(rayColo) ? rayColo : "",
           hint: cfRay ? `ray=${cfRay}` : "",
         };
       }
@@ -1229,7 +1388,7 @@
           cloudflareEdgeObserved: hasCfHeader || is1003,
           reason,
           cfRay,
-          colo: rayColo,
+          colo: isValidIataColo(rayColo) ? rayColo : "",
           hint: hintParts.join(" "),
         };
       }
@@ -1241,7 +1400,7 @@
           cloudflareEdgeObserved: true,
           reason: "https-proxy-form-400",
           cfRay,
-          colo: rayColo,
+          colo: isValidIataColo(rayColo) ? rayColo : "",
           hint: cfRay ? `ray=${cfRay}` : "cf-rejected-absolute-uri",
         };
       }
@@ -1253,19 +1412,92 @@
           cloudflareEdgeObserved: hasCfHeader,
           reason: `http-${res.status}`,
           cfRay,
-          colo: rayColo,
+          colo: isValidIataColo(rayColo) ? rayColo : "",
           hint: cfRay ? `ray=${cfRay}` : "",
         };
       }
 
-      if (res.status === 200 || res.status === 204) {
-        const trace = res.status === 200 ? parseCloudflareTrace(res.body) : null;
-        if (res.status === 200 && !trace && !hasCfHeader) {
+      if (res.status === 204) {
+        if (!isCustom204 || isHttpsNode || !hasCfHeader) {
           return {
             ...base,
             httpReachable: true,
-            reason: "invalid-edge-body",
+            cloudflareEdgeObserved: hasCfHeader,
+            reason: isHttpsNode ? "https-trace-required" : "unexpected-204-for-probe",
+            cfRay,
+            colo: isValidIataColo(rayColo) ? rayColo : "",
+          };
+        }
+        return {
+          ...base,
+          ok: true,
+          httpReachable: true,
+          cloudflareEdgeObserved: hasCfHeader,
+          hostRoutingVerified: true,
+          reason: "http-204-custom",
+          cfRay,
+          colo: isValidIataColo(rayColo) ? rayColo : "",
+          hint: isValidIataColo(rayColo) ? `colo=${rayColo}` : "status=204",
+        };
+      }
+
+      if (res.status === 200) {
+        if (isCustom204) {
+          return {
+            ...base,
+            httpReachable: true,
+            cloudflareEdgeObserved: hasCfHeader,
+            reason: "expected-204-got-200",
+            cfRay,
+          };
+        }
+        const trace = parseCloudflareTrace(res.body);
+        if (!trace) {
+          return {
+            ...base,
+            httpReachable: true,
+            cloudflareEdgeObserved: hasCfHeader,
+            reason: "invalid-trace-body",
+            cfRay,
             hint: cleanBodySnippet(res.body, 50),
+          };
+        }
+        const colo = isValidIataColo(trace.colo) ? trace.colo : isValidIataColo(rayColo) ? rayColo : "";
+        if (!colo) {
+          return {
+            ...base,
+            httpReachable: true,
+            cloudflareEdgeObserved: hasCfHeader,
+            reason: "trace-missing-colo",
+            cfRay,
+          };
+        }
+        const expectedDom = String(probeDomain || "").toLowerCase();
+        const gotTraceHost = String(trace.h || "").toLowerCase();
+        if (!gotTraceHost || gotTraceHost !== expectedDom) {
+          return {
+            ...base,
+            httpReachable: true,
+            cloudflareEdgeObserved: hasCfHeader || Boolean(trace.fl),
+            reason: gotTraceHost ? `trace-host-mismatch:${gotTraceHost}` : "trace-missing-h",
+            cfRay,
+            colo,
+            traceHost: gotTraceHost,
+          };
+        }
+        if (!hasCfHeader && !trace.fl) {
+          return {
+            ...base,
+            httpReachable: true,
+            reason: "missing-cf-signature",
+            colo,
+            traceHost: gotTraceHost,
+          };
+        }
+        if (isHttpsNode && trace.visitScheme !== "https") {
+          return {
+            ...base, httpReachable: true, cloudflareEdgeObserved: true,
+            reason: "trace-https-scheme-unverified", cfRay, colo, traceHost: gotTraceHost,
           };
         }
         return {
@@ -1275,37 +1507,26 @@
           cloudflareEdgeObserved: true,
           hostRoutingVerified: true,
           httpsVerified: isHttpsNode,
-          reason: isHttpsNode ? `https443-${res.status}` : `http-${res.status}-trace`,
+          reason: isHttpsNode ? "https443-200-trace" : "http-200-trace",
           cfRay,
-          colo: (trace && trace.colo) || rayColo,
-          hint: (trace && trace.colo) || rayColo ? `colo=${(trace && trace.colo) || rayColo}` : "",
+          colo,
+          traceHost: gotTraceHost,
+          hint: `colo=${colo}`,
         };
       }
 
       if ([301, 302, 308].includes(res.status)) {
-        if (isExpectedCloudflareRedirect(res.headers, probeDomain)) {
-          return {
-            ...base,
-            ok: true,
-            httpReachable: true,
-            cloudflareEdgeObserved: true,
-            hostRoutingVerified: true,
-            httpsVerified: isHttpsNode,
-            reason: isHttpsNode ? "https443-30x-cf-edge" : "http-30x-cf-edge",
-            cfRay,
-            colo: rayColo,
-            hint: `status=${res.status}`,
-          };
-        }
+        const isCfHttpsRedirect = isExpectedCloudflareRedirect(res.headers, probeDomain);
         const loc = getHeaderCaseInsensitive(res.headers, "location").slice(0, 60);
         return {
           ...base,
           httpReachable: true,
-          cloudflareEdgeObserved: hasCfHeader,
-          reason: "unexpected-redirect",
+          cloudflareEdgeObserved: hasCfHeader || isCfHttpsRedirect,
+          redirectObserved: true,
+          reason: isCfHttpsRedirect ? "http-30x-cf-edge" : "unexpected-redirect",
           cfRay,
-          colo: rayColo,
-          hint: loc ? `loc=${loc}` : "",
+          colo: isValidIataColo(rayColo) ? rayColo : "",
+          hint: loc ? `loc=${loc}` : `status=${res.status}`,
         };
       }
 
@@ -1315,7 +1536,7 @@
         cloudflareEdgeObserved: hasCfHeader,
         reason: `http-${res.status || "0"}`,
         cfRay,
-        colo: rayColo,
+        colo: isValidIataColo(rayColo) ? rayColo : "",
       };
     }
 
@@ -1323,94 +1544,142 @@
       const probeDomain = config.probeDomain || DEFAULT_PROBE_DOMAIN;
       const customHttpProbe =
         config.probeUrl && config.probeUrl.toLowerCase().startsWith("http://") ? config.probeUrl : "";
-      const isTinyConnectivityProbe = !customHttpProbe || /generate_204|cdn-cgi\/trace/i.test(customHttpProbe);
-      const customConnParsed = customHttpProbe && isTinyConnectivityProbe ? parseUrlPath(customHttpProbe) : null;
       const reqMode = config.probeMode === "auto" ? "http-node" : config.probeMode || "http-node";
+      const parsedCustom = customHttpProbe ? parseUrlPath(customHttpProbe) : null;
+      const customPath = parsedCustom ? parsedCustom.path.split(/[?#]/, 1)[0] : "";
+      const isGenerate204 = /\/generate_204$/i.test(customPath);
+      const isTinyConnectivityProbe = isGenerate204 || customPath === "/cdn-cgi/trace";
+      const sameProbeHost = parsedCustom?.host.toLowerCase() === probeDomain;
+      const customConnParsed = reqMode !== "https-node" && isTinyConnectivityProbe && sameProbeHost ? parsedCustom : null;
+      const speedUrl = customHttpProbe && !isTinyConnectivityProbe &&
+        (reqMode !== "https-node" || sameProbeHost) ? customHttpProbe : "";
 
       return {
         requestedProbeMode: reqMode,
         probeDomain,
         connectivityPath: customConnParsed ? customConnParsed.path : "/cdn-cgi/trace",
         connectivityPort: customConnParsed && customConnParsed.port ? customConnParsed.port : null,
-        speedUrl: customHttpProbe && !isTinyConnectivityProbe ? customHttpProbe : "",
-        speedSource: customHttpProbe && !isTinyConnectivityProbe ? "custom-http" : "",
+        isGenerate204: Boolean(customConnParsed && isGenerate204),
+        speedUrl,
+        speedSource: speedUrl ? "custom-http" : "",
       };
     }
 
     /**
-     * Check whether Loon supports credential-free inline `https` node (port 443 + SNI + cert verification).
-     * Requires positive pass AND wrong-SNI failure (proving real TLS cert verification).
+     * Full 4-step verification matrix for experimental `https-node`:
+     * 1) Candidate A + valid SNI -> valid Trace 200
+     * 2) Candidate A + invalid SNI -> explicit certificate/hostname rejection
+     * 3) 192.0.2.1 + valid SNI -> must fail (non-bypass proof)
+     * 4) Recovery re-test Candidate A + valid SNI -> valid Trace 200
      */
     async function probeHttpsNodeCapability(candidate, plan, env, budget) {
-      if (!budget.tryReserve(3500)) {
-        return { supported: false, reason: "budget-exhausted", detail: "" };
-      }
+      const portSuffix = plan.connectivityPort ? `:${plan.connectivityPort}` : "";
+      const targetUrl = `http://${plan.probeDomain}${portSuffix}${plan.connectivityPath}`;
+      const meta = { isGenerate204: plan.isGenerate204 };
+      const headers = { "User-Agent": DEFAULT_SAFARI_UA, "Cache-Control": "no-cache", Connection: "close" };
 
-      const targetUrl = `http://${plan.probeDomain}${plan.connectivityPath}`;
-      const res = await runtime.httpRequest(
+      if (!budget.tryReserve(3500)) return { supported: false, reason: "budget-exhausted", detail: "" };
+      const res1 = await runtime.httpRequest(
         "get",
         {
           url: targetUrl,
           node: buildInlineHttpsNode(candidate.ip, plan.probeDomain),
           timeout: 3000,
-          headers: {
-            "User-Agent": DEFAULT_SAFARI_UA,
-            "Cache-Control": "no-cache",
-          },
+          headers,
         },
         env,
         { retainBody: true, maxRetainedChars: 4096 }
       );
-      budget.recordCompletion(res);
-
-      const evalPos = evaluateEdgeResponse(res, plan.probeDomain, "https-node");
-      if (!evalPos.ok) {
+      budget.recordCompletion(res1);
+      const eval1 = evaluateEdgeResponse(res1, plan.probeDomain, "https-node", meta);
+      if (!eval1.ok) {
         return {
           supported: false,
-          reason: evalPos.reason || "https-node-failed",
-          detail: `${candidate.ip}: ${evalPos.reason}${res.status ? `(${res.status})` : ""} ${evalPos.hint || ""}`.trim(),
+          reason: eval1.reason || "https-node-failed",
+          positiveFailed: true,
+          detail: `正对照(${candidate.ip}): ${eval1.reason}`,
         };
       }
 
-      // Negative SNI control: must FAIL strict TLS verification
-      if (!budget.tryReserve(3000)) {
-        return { supported: false, reason: "budget-exhausted", detail: "跳过错SNI负对照" };
-      }
-      const negRes = await runtime.httpRequest(
+      // An SNI alert or a timeout alone does not demonstrate certificate validation.
+      if (!budget.tryReserve(3000)) return { supported: false, reason: "budget-exhausted", detail: "" };
+      const wrongSniRes = await runtime.httpRequest(
         "get",
         {
           url: targetUrl,
           node: buildInlineHttpsNode(candidate.ip, "invalid-cf-sni.invalid"),
           timeout: 2500,
-          headers: {
-            "User-Agent": DEFAULT_SAFARI_UA,
-            "Cache-Control": "no-cache",
-          },
+          headers,
         },
         env,
         { retainBody: false }
       );
-      budget.recordCompletion(negRes);
-
-      if (negRes.ok) {
+      budget.recordCompletion(wrongSniRes);
+      if (!isCertificateControlFailure(wrongSniRes)) {
         return {
           supported: false,
-          reason: "https-node-sni-unverified",
-          detail: "负对照(错误SNI)意外通过，拒绝使用未校验TLS的模式",
+          reason: wrongSniRes.ok ? "https-node-sni-unverified" : `wrong-sni-no-cert-rejection:${wrongSniRes.errorType}`,
+          detail: `错 SNI 负对照缺少明确的证书或主机名拒绝 (${wrongSniRes.ok ? "HTTP " + wrongSniRes.status : wrongSniRes.errorType})`,
+        };
+      }
+
+      // Unreachable IP isolation control
+      if (!budget.tryReserve(3000)) return { supported: false, reason: "budget-exhausted", detail: "" };
+      const negIpRes = await runtime.httpRequest(
+        "get",
+        {
+          url: targetUrl,
+          node: buildInlineHttpsNode(NEGATIVE_CONTROL_IP, plan.probeDomain),
+          timeout: 2500,
+          headers,
+        },
+        env,
+        { retainBody: false }
+      );
+      budget.recordCompletion(negIpRes);
+      if (!isTransportControlFailure(negIpRes)) {
+        return {
+          supported: false,
+          reason: "https-node-binding-invalid",
+          detail: `负对照(${NEGATIVE_CONTROL_IP})未得到明确的连接失败 (${negIpRes.status || negIpRes.errorType})`,
+        };
+      }
+
+      // Recovery confirmation
+      if (!budget.tryReserve(3000)) return { supported: false, reason: "budget-exhausted", detail: "" };
+      const recoverRes = await runtime.httpRequest(
+        "get",
+        {
+          url: targetUrl,
+          node: buildInlineHttpsNode(candidate.ip, plan.probeDomain),
+          timeout: 3000,
+          headers,
+        },
+        env,
+        { retainBody: true, maxRetainedChars: 4096 }
+      );
+      budget.recordCompletion(recoverRes);
+      const evalRecover = evaluateEdgeResponse(recoverRes, plan.probeDomain, "https-node", meta);
+      if (!evalRecover.ok) {
+        return {
+          supported: false,
+          reason: `recovery-failed:${evalRecover.reason}`,
+          detail: `恢复对照(${candidate.ip})失败: ${evalRecover.reason}`,
         };
       }
 
       return {
         supported: true,
-        reason: "verified-https443",
-        detail: `${candidate.ip}: TLS443+SNI验证通过(${evalPos.reason})，错SNI被拦截(${negRes.errorType})`,
-        firstEval: evalPos,
-        firstRes: res,
+        reason: "verified-https443-matrix",
+        detail: `TLS443验证矩阵通过(正/${candidate.ip}·错SNI=${wrongSniRes.errorType}·负IP=${negIpRes.errorType}·恢复通过)`,
       };
     }
 
     async function runSingleConnectivityProbe(candidate, plan, activeMethod, timeoutMs, env) {
       const portSuffix = plan.connectivityPort ? `:${plan.connectivityPort}` : "";
+      const meta = { isGenerate204: plan.isGenerate204 };
+      const headers = { "User-Agent": DEFAULT_SAFARI_UA, Accept: "*/*", "Cache-Control": "no-cache", Connection: "close" };
+
       if (activeMethod === "https-node") {
         const res = await runtime.httpRequest(
           "get",
@@ -1418,16 +1687,12 @@
             url: `http://${plan.probeDomain}${portSuffix}${plan.connectivityPath}`,
             node: buildInlineHttpsNode(candidate.ip, plan.probeDomain),
             timeout: timeoutMs,
-            headers: {
-              "User-Agent": DEFAULT_SAFARI_UA,
-              Accept: "*/*",
-              "Cache-Control": "no-cache",
-            },
+            headers,
           },
           env,
           { retainBody: true, maxRetainedChars: 4096 }
         );
-        const evalRes = evaluateEdgeResponse(res, plan.probeDomain, "https-node");
+        const evalRes = evaluateEdgeResponse(res, plan.probeDomain, "https-node", meta);
         return { res, ...evalRes };
       }
 
@@ -1438,16 +1703,12 @@
             url: `http://${plan.probeDomain}${portSuffix}${plan.connectivityPath}`,
             node: buildInlineHttpNode(candidate.ip),
             timeout: timeoutMs,
-            headers: {
-              "User-Agent": DEFAULT_SAFARI_UA,
-              Accept: "*/*",
-              "Cache-Control": "no-cache",
-            },
+            headers,
           },
           env,
           { retainBody: true, maxRetainedChars: 4096 }
         );
-        const evalRes = evaluateEdgeResponse(res, plan.probeDomain, "http-node");
+        const evalRes = evaluateEdgeResponse(res, plan.probeDomain, "http-node", meta);
         return { res, ...evalRes };
       }
 
@@ -1458,17 +1719,22 @@
           node: "DIRECT",
           timeout: timeoutMs,
           headers: {
+            ...headers,
             Host: `${plan.probeDomain}${portSuffix}`,
-            "User-Agent": DEFAULT_SAFARI_UA,
-            Accept: "*/*",
-            "Cache-Control": "no-cache",
           },
         },
         env,
         { retainBody: true, maxRetainedChars: 4096 }
       );
-      const evalRes = evaluateEdgeResponse(res, plan.probeDomain, "http-direct");
+      const evalRes = evaluateEdgeResponse(res, plan.probeDomain, "http-direct", meta);
       return { res, ...evalRes };
+    }
+
+    function parseExplicitBytesParam(urlText) {
+      const m = String(urlText || "").match(/[?&]bytes=(\d+)/i);
+      if (!m) return 0;
+      const val = Number.parseInt(m[1], 10);
+      return Number.isFinite(val) && val > 0 ? val : 0;
     }
 
     async function runSingleThroughputProbe(candidate, config, plan, activeMethod, env) {
@@ -1542,10 +1808,15 @@
         return { ok: false, reason: "html-error-page", status: res.status, bytes: res.bytes, elapsedMs, mbps: null, mibs: null };
       }
 
+      // Do NOT allow arbitrary tiny Content-Length header to shrink below expected minimum floor (256 KiB)
+      const explicitParamBytes = parseExplicitBytesParam(plan.speedUrl);
       const contentLengthHeader = Number.parseInt(getHeaderCaseInsensitive(res.headers, "content-length"), 10);
-      const minAcceptedBytes = Number.isFinite(contentLengthHeader) && contentLengthHeader > 0
-        ? Math.max(16 * 1024, Math.floor(contentLengthHeader * 0.95))
-        : 16 * 1024;
+      const expectedTargetBytes = Math.max(
+        MIN_THROUGHPUT_BYTES,
+        explicitParamBytes,
+        Number.isFinite(contentLengthHeader) && contentLengthHeader > 0 ? contentLengthHeader : 0
+      );
+      const minAcceptedBytes = Math.max(MIN_THROUGHPUT_BYTES, Math.floor(expectedTargetBytes * 0.95));
 
       if (res.bytes < minAcceptedBytes) {
         return { ok: false, reason: "payload-incomplete", status: res.status, bytes: res.bytes, elapsedMs, mbps: null, mibs: null };
@@ -1574,6 +1845,7 @@
         cloudflareEdgeObserved: false,
         hostRoutingVerified: false,
         httpsVerified: false,
+        redirectObserved: false,
         colo: "",
         cfRay: "",
         attempts: 0,
@@ -1582,18 +1854,17 @@
         timeouts: 0,
         rateLimited: false,
         followupLatencies: [],
+        followupMedianMs: null,
         throughputMbps: null,
         throughputMiBs: null,
         throughputBytes: 0,
         throughputMs: null,
+        throughputProtocol: "",
         throughputStatus: "not-tested",
         lastFailureReason: "",
       };
     }
 
-    /**
-     * Execute Capability Detection -> Preflight -> Stage B -> Stage C -> Stage D.
-     */
     async function runStagedProbes(candidates, config, plan, env, rng = Math.random) {
       const preset = config.preset;
       const budget = createBudgetController(preset);
@@ -1611,20 +1882,30 @@
           ? "http-direct"
           : "http-node";
       let capabilityNote = "";
+      let isolationStatus = activeMethod === "http-direct" ? "direct-host-unverified" : "pending";
 
       if (activeMethod === "https-node" && candidates.length > 0) {
-        const cap = await probeHttpsNodeCapability(candidates[0], plan, env, budget);
+        let cap;
+        const positiveFailures = [];
+        for (const candidate of candidates.slice(0, 3)) {
+          cap = await probeHttpsNodeCapability(candidate, plan, env, budget);
+          if (!cap.positiveFailed) break;
+          positiveFailures.push(cap.detail);
+        }
+        if (!cap.supported) cap.detail = [...new Set([...positiveFailures, cap.detail].filter(Boolean))].join(" · ");
         if (cap.supported) {
           capabilityNote = cap.detail;
+          isolationStatus = "indirect-https443-matrix";
         } else {
           return {
             rows: Array.from(candidateStates.values()),
             edgeReferenceCandidates: [],
             activeMethod: "https-node",
+            isolationStatus: "failed-https-matrix",
             capabilityNote: cap.detail || cap.reason,
             preflightAborted: true,
             preflightReason: "https-node-unsupported",
-            preflightMessage: `原生 443 https 节点探测预检未通过 (${cap.reason})。可运行“诊断”排查或将探测方式切回推荐的 http-node。`,
+            preflightMessage: `原生 443 https 节点验证矩阵未通过 (${cap.reason})。${cap.detail || ""}`,
             systemicFailure: true,
             budget: {
               elapsedMs: budget.elapsedMs(),
@@ -1665,6 +1946,7 @@
         st.cloudflareEdgeObserved = st.cloudflareEdgeObserved || Boolean(outcome.cloudflareEdgeObserved);
         st.hostRoutingVerified = st.hostRoutingVerified || Boolean(outcome.hostRoutingVerified);
         st.httpsVerified = st.httpsVerified || Boolean(outcome.httpsVerified);
+        st.redirectObserved = st.redirectObserved || Boolean(outcome.redirectObserved);
         if (outcome.cfRay) st.cfRay = outcome.cfRay;
         if (outcome.colo) st.colo = outcome.colo;
 
@@ -1691,7 +1973,6 @@
         }
       }
 
-      // Preflight batch (+ parallel 192.0.2.1 negative isolation check for http-node)
       const preflightCount = Math.min(preset.preflightCount || 4, candidates.length);
       const preflightBatch = candidates.slice(0, preflightCount);
       const remainingBatch = candidates.slice(preflightCount);
@@ -1724,11 +2005,13 @@
         ...preflightBatch.map((item) => preflightLimiter(() => executeFirstProbe(item))),
       ]);
 
-      if (activeMethod === "http-node" && httpNodeNegRes) {
-        if (httpNodeNegRes.ok) {
-          debugSamples.unshift(`隔离检查异常: ${NEGATIVE_CONTROL_IP} 返回 HTTP ${httpNodeNegRes.status}`);
+      if (activeMethod === "http-node") {
+        if (!isTransportControlFailure(httpNodeNegRes)) {
+          isolationStatus = "failed-neg-passed";
+          debugSamples.unshift(`隔离校验异常: ${NEGATIVE_CONTROL_IP} (${httpNodeNegRes?.status || httpNodeNegRes?.errorType || "未执行"})`);
         } else {
-          debugSamples.unshift(`隔离校验(${NEGATIVE_CONTROL_IP}): 已拦截(${httpNodeNegRes.errorType})`);
+          isolationStatus = "indirect-neg-timeout";
+          debugSamples.unshift(`间接隔离校验(${NEGATIVE_CONTROL_IP}): 已拦截(${httpNodeNegRes.errorType})`);
         }
       }
 
@@ -1741,12 +2024,11 @@
       let preflightReason = "";
       let preflightMessage = "";
 
-      if (activeMethod === "http-node" && httpNodeNegRes && httpNodeNegRes.ok) {
+      if (activeMethod === "http-node" && !isTransportControlFailure(httpNodeNegRes)) {
         preflightAborted = true;
         preflightReason = "http-node-binding-invalid";
         preflightMessage =
-          "安全校验失败：内联 http 节点对负对照 192.0.2.1 意外返回成功（疑似回退走 DNS 而非直连目标 IP），已安全中止并拒绝输出伪优选规则。";
-        // Clear preflight false positives so scorer never emits unverified winners
+          "内联 HTTP 节点对 192.0.2.1 负对照未得到明确的连接失败，无法确认候选 IP 隔离。";
         for (const st of candidateStates.values()) {
           st.firstProbeOk = false;
           st.successes = 0;
@@ -1755,11 +2037,10 @@
         preflightAborted = true;
         preflightReason = preflight1003Count >= preflightWafCount ? "l1-host-unverified-1003" : "l1-waf-blocked";
         preflightMessage = preflight1003Count >= preflightWafCount
-          ? `HTTP 探测收到 Cloudflare 1003 边缘拒绝（"${plan.probeDomain}" 未能在当前方式下通过边缘路由验证），已提前停止扫描。请运行“CF Optimizer · 网络能力诊断”确认环境。`
+          ? `HTTP 探测收到 Cloudflare 1003 边缘拒绝（"${plan.probeDomain}" 未能在当前方式下通过边缘路由验证），已提前停止扫描。请运行“网络能力诊断”确认环境。`
           : `HTTP 探测被 "${plan.probeDomain}" WAF/验证页拦截 (403)，已提前停止扫描。请更换“测速业务域名(probe_domain)”（如 cloudflare.com）。`;
       }
 
-      // Stage B: Remaining candidates
       if (!preflightAborted && remainingBatch.length > 0) {
         const coarseLimiter = utils.createLimiter(preset.coarseConcurrency);
         await Promise.all(remainingBatch.map((item) => coarseLimiter(() => executeFirstProbe(item))));
@@ -1781,7 +2062,7 @@
       const finalists = coarseSurvivors.slice(0, preset.coarseKeep);
       for (const baseIp of baselineSet) {
         const cur = candidateStates.get(baseIp);
-        if (cur && cur.firstProbeOk && !finalists.some((f) => f.ip === cur.ip)) {
+        if (cur && cur.attempts > 0 && !finalists.some((f) => f.ip === cur.ip)) {
           finalists.push(cur);
         }
       }
@@ -1821,6 +2102,10 @@
               if (outcome.ok) {
                 st.successes += 1;
                 st.followupLatencies.push(outcome.res.latencyMs);
+                st.httpReachable = true;
+                st.cloudflareEdgeObserved = st.cloudflareEdgeObserved || outcome.cloudflareEdgeObserved;
+                st.hostRoutingVerified = st.hostRoutingVerified || outcome.hostRoutingVerified;
+                st.httpsVerified = st.httpsVerified || outcome.httpsVerified;
                 if (!st.colo && outcome.colo) st.colo = outcome.colo;
               } else {
                 st.failures += 1;
@@ -1834,26 +2119,25 @@
       }
 
       const rows = allFirstProbeStates.map((st) => {
-        const allLatencies = st.followupLatencies.length
-          ? st.followupLatencies
-          : st.firstProbeMs !== null
-          ? [st.firstProbeMs]
-          : [];
+        const followupMedian = utils.median(st.followupLatencies);
+        const allLatencies = st.firstProbeMs === null ? st.followupLatencies : [st.firstProbeMs, ...st.followupLatencies];
         const medianMs = utils.median(allLatencies);
         const maxMs = allLatencies.length ? Math.max(...allLatencies) : null;
-        const madMs = utils.mad(allLatencies);
+        // Do not pretend single sample has MAD=0 stability! Leave null unless >=2 follow-up samples exist.
+        const madMs = st.followupLatencies.length >= 2 ? Math.round(utils.mad(st.followupLatencies)) : null;
         const successRate = st.attempts > 0 ? st.successes / st.attempts : 0;
         return {
           ...st,
+          followupMedianMs: followupMedian !== null ? Math.round(followupMedian) : null,
           medianMs: medianMs !== null ? Math.round(medianMs) : null,
           maxMs: maxMs !== null ? Math.round(maxMs) : null,
-          madMs: Math.round(madMs),
+          madMs,
           successRate: Number(successRate.toFixed(3)),
         };
       });
 
       const throughputEligible = rows
-        .filter((r) => r.followupLatencies.length > 0 && r.successes * 3 >= r.attempts * 2 && !r.rateLimited)
+        .filter((r) => r.attempts >= 3 && r.followupLatencies.length >= 2 && r.successes * 3 >= r.attempts * 2 && !r.rateLimited)
         .sort((a, b) => {
           if (b.successRate !== a.successRate) return b.successRate - a.successRate;
           return (a.medianMs || 9999) - (b.medianMs || 9999);
@@ -1864,8 +2148,9 @@
         const curRow = rows.find((r) => r.ip === baseIp);
         if (
           curRow &&
+          curRow.attempts >= 3 &&
           curRow.successes * 3 >= curRow.attempts * 2 &&
-          curRow.followupLatencies.length > 0 &&
+          curRow.followupLatencies.length >= 2 &&
           !throughputEligible.some((r) => r.ip === curRow.ip)
         ) {
           throughputEligible.push(curRow);
@@ -1879,20 +2164,21 @@
       if (preflightAborted) {
         throughputNote = preflightMessage;
       } else if (!config.speed) {
-        throughputNote = "已跳过下载吞吐测试，按可用率、延迟中位数与抖动优选。";
+        throughputNote = "已跳过下载吞吐测试，仅按可信度、成功率、延迟与稳定性择优。";
       } else if (!plan.speedUrl) {
         throughputNote =
-          "吞吐未测：Loon DIRECT 无法在无代理节点条件下固定 IP 测试 HTTPS 下载，且未填写可用 http:// 测速文件 URL；已如实跳过且不伪造带宽。";
+          "吞吐未测：当前无合法固定 IP 可下载测试端（Loon 无代理节点时无法固定 IP 测 HTTPS 下载）；已跳过且不推测带宽。";
       } else if (!throughputEligible.length) {
-        throughputNote = "无满足稳定性门槛的候选进入吞吐量复测。";
+        throughputNote = "无满足 >=3 次完整复测门槛的候选进入吞吐量测试。";
       } else {
         for (const row of throughputEligible) {
-          if (!budget.tryReserve(preset.throughputTimeoutMs + 500, 64 * 1024)) {
+          if (!budget.tryReserve(preset.throughputTimeoutMs + 500, MIN_THROUGHPUT_BYTES)) {
             if (!throughputNote) throughputNote = budget.abortedReason || "已达流量或时间预算上限，部分候选未测吞吐量";
             break;
           }
           const tp = await runSingleThroughputProbe(row, config, plan, activeMethod, env);
           budget.recordCompletion({ bytes: tp.bytes || 0, status: tp.status || 0 });
+          row.throughputProtocol = activeMethod === "https-node" ? "https-443" : "http-80";
           if (tp.ok) {
             row.throughputMbps = tp.mbps;
             row.throughputMiBs = tp.mibs;
@@ -1910,7 +2196,7 @@
           }
         }
         if (!throughputNote && !throughputTestedAny) {
-          throughputNote = "自定义 HTTP 测速端点未能返回有效 200 大体积响应（或被重定向），已安全降级为稳定性排序。";
+          throughputNote = "自定义 HTTP 测速端点未能通过 >=256KiB 完整度与 200 非 HTML 校验，已安全降级。";
         }
       }
 
@@ -1918,6 +2204,7 @@
         rows,
         edgeReferenceCandidates,
         activeMethod,
+        isolationStatus,
         capabilityNote,
         preflightAborted,
         preflightReason,
@@ -1942,14 +2229,17 @@
 
     return {
       DEFAULT_PROBE_DOMAIN,
-      DEFAULT_SPEED_HOST,
       NEGATIVE_CONTROL_IP,
+      MIN_THROUGHPUT_BYTES,
       DEFAULT_SAFARI_UA,
       createBudgetController,
       parseColoFromCfRay,
+      isValidIataColo,
       parseCloudflareTrace,
       buildInlineHttpsNode,
       buildInlineHttpNode,
+      isTransportControlFailure,
+      isCertificateControlFailure,
       parseUrlPath,
       evaluateEdgeResponse,
       buildProbePlan,
@@ -1963,8 +2253,8 @@
   // --- src/diagnose.js ---
   const _mod_diagnose = (function () {
     /**
-     * Independent minimal network & Loon API diagnostic probe (Cases A-G + Neg controls).
-     * Zero proxy-node dependencies; strictly validates DIRECT / built-in http & https inline nodes.
+     * Minimal network & Loon API diagnostic probe (Cases A-G + recovery/negative isolation controls).
+     * Strictly distinguishes Trace 200 host verification, explicit TLS rejection, and timeouts.
      */
 
     const utils = _mod_utils;
@@ -1973,14 +2263,9 @@
 
     const DEFAULT_IP_A = "104.16.132.229";
     const DEFAULT_IP_B = "172.64.155.209";
-    const NEGATIVE_CONTROL_IP = "192.0.2.1"; // RFC 5737 TEST-NET-1
+    const NEGATIVE_CONTROL_IP = "192.0.2.1";
 
-    function extractTraceField(body, key) {
-      const m = String(body || "").match(new RegExp(`^${key}=(.+)$`, "m"));
-      return m ? m[1].trim() : "";
-    }
-
-    async function runHttpDiagCase(label, url, options = {}, env) {
+    async function runHttpDiagCase(label, url, options = {}, env, probeDomainForEval = "") {
       const res = await runtime.httpRequest(
         "get",
         {
@@ -1995,11 +2280,17 @@
       const server = headers.server || headers.Server || "";
       const cfRay = headers["cf-ray"] || headers["CF-Ray"] || "";
       const location = headers.location || headers.Location || "";
+      const trace = res.ok && res.status === 200 ? probe.parseCloudflareTrace(res.body) : null;
       const snippet = String(res.body || "")
         .replace(/<[^>]+>/g, " ")
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 70);
+
+      const colo = (trace && probe.isValidIataColo(trace.colo) ? trace.colo : "") || probe.parseColoFromCfRay(cfRay);
+      const traceHostMatched = Boolean(
+        trace && trace.h && probeDomainForEval && trace.h.toLowerCase() === probeDomainForEval.toLowerCase()
+      );
 
       return {
         label,
@@ -2012,8 +2303,11 @@
         server,
         cfRay,
         location,
-        colo: extractTraceField(res.body, "colo") || probe.parseColoFromCfRay(cfRay),
-        traceIp: extractTraceField(res.body, "ip"),
+        colo,
+        traceHost: trace ? trace.h : "",
+        traceHostMatched,
+        visitScheme: trace ? trace.visitScheme : "",
+        traceIp: trace ? trace.ip : "",
         snippet,
       };
     }
@@ -2024,50 +2318,48 @@
       if (c.server) parts.push(`srv=${c.server}`);
       if (c.cfRay) parts.push(`ray=${c.cfRay}`);
       if (c.colo) parts.push(`colo=${c.colo}`);
+      if (c.traceHost) parts.push(`h=${c.traceHost}`);
       if (c.location) parts.push(`loc=${c.location.slice(0, 45)}`);
       if (c.snippet && (c.status === 403 || c.status === 400 || !c.ok)) parts.push(`body="${c.snippet}"`);
       if (!c.ok && c.errorMessage) parts.push(`msg="${c.errorMessage.slice(0, 50)}"`);
       return parts.join(" | ");
     }
 
-    function diagnoseHostAndTlsBehavior(caseC, caseD, caseE, caseG1, caseG1Neg, caseG2, caseG2Empty, caseG3) {
+    function hasHttpsTrace(observation) {
+      return observation.ok && observation.status === 200 && observation.traceHostMatched &&
+        observation.visitScheme === "https" && Boolean(observation.colo);
+    }
+
+    function diagnoseHostAndTlsBehavior(caseC, caseD, caseE, caseG1, caseG1Neg, caseG1Recover, caseG2, caseG3, tlsMatrixVerified) {
       const is1003 = (c) => c.status === 403 && /1003|direct ip/i.test(c.snippet || "");
       const parts = [];
 
-      if (caseG1 && caseG1.ok && !is1003(caseG1)) {
-        if (caseG1Neg && !caseG1Neg.ok) {
-          parts.push(`内联http节点真实绑定IP生效(HTTP ${caseG1.status}, Neg已拦截)`);
-        } else if (caseG1Neg && caseG1Neg.ok) {
-          parts.push(`⚠️内联http节点对192.0.2.1仍通，怀疑被忽略回退DNS`);
-        }
+      if (caseG1.status === 200 && caseG1.traceHostMatched && caseG1.colo &&
+          caseG1Recover.status === 200 && caseG1Recover.traceHostMatched && probe.isTransportControlFailure(caseG1Neg)) {
+        parts.push(`http-node 正向 Trace、负 IP (${caseG1Neg.errorType}) 与恢复对照通过`);
+      } else if (caseG1Neg.ok) {
+        parts.push("http-node 的 192.0.2.1 负对照返回 HTTP，请核查实际路由");
       }
 
-      const bestHttps =
-        caseG2 && (caseG2.status === 200 || caseG2.status === 204 || caseG2.status === 301 || caseG2.status === 308)
-          ? caseG2
-          : caseG2Empty && (caseG2Empty.status === 200 || caseG2Empty.status === 204 || caseG2Empty.status === 301 || caseG2Empty.status === 308)
-          ? caseG2Empty
-          : null;
-
-      if (bestHttps && caseG3 && !caseG3.ok) {
-        parts.push("原生443 https节点验证可用(SNI+证书校验有效)");
-      } else if (caseG2Empty && caseG2Empty.ok) {
-        parts.push(`带空凭据https节点返回HTTP ${caseG2Empty.status}`);
+      if (tlsMatrixVerified) {
+        parts.push("https-node 443 正向 Trace、错 SNI、负 IP 与恢复对照通过");
+      } else if (hasHttpsTrace(caseG2)) {
+        parts.push("https-node 正向 HTTPS Trace 已收到，证书拒绝、负 IP 或恢复对照未通过");
+      } else if (caseG3 && !caseG3.ok && caseG3.errorType === "timeout") {
+        parts.push(
+          `原生443 https受限(G2=${caseG2 ? caseG2.errorType || caseG2.status : "-"}, G3超时不可证明证书校验)`
+        );
       } else if (caseG2) {
-        parts.push(`原生443 https受限(G2:${caseG2.errorType || caseG2.status}/G2e:${caseG2Empty ? caseG2Empty.errorType || caseG2Empty.status : "-"})`);
+        parts.push(`原生443 https受限(${caseG2.errorType || caseG2.status})`);
       }
 
-      if (caseC.ok && !caseE.ok && is1003(caseE)) {
+      if (caseC.status === 200 && caseC.traceHostMatched && is1003(caseE)) {
         parts.push("DIRECT Host头透传正常");
       } else if (is1003(caseC) && is1003(caseD) && is1003(caseE)) {
-        parts.push("DIRECT http://<IP> Host头未透传(1003)");
-      } else if (caseC.status === 403 && caseC.cfRay) {
-        parts.push(`C 返回 HTTP 403`);
-      } else if (!caseC.ok) {
-        parts.push(`C 不可达(${caseC.errorType || "network"})`);
+        parts.push("DIRECT http://<IP> 未透传Host(1003)");
       }
 
-      return parts.join("；") || "请结合 A–G 各行响应核对网络能力。";
+      return parts.join("；") || "请结合 A–G 各行日志核对实际网络能力。";
     }
 
     async function runNetworkDiagnostics(params = {}, env = globalThis) {
@@ -2082,7 +2374,7 @@
         const marker = `diag-${Date.now()}`;
         runtime.safeStoreWrite(marker, "CF_OPT_POC_TMP", env);
         storeOk = runtime.safeStoreRead("CF_OPT_POC_TMP", env) === marker;
-        runtime.safeStoreWrite("", "CF_OPT_POC_TMP", env);
+        runtime.safeStoreDelete("CF_OPT_POC_TMP", env);
       }
 
       const dnsResult = rt.hasDnsQuery
@@ -2106,31 +2398,36 @@
         "A:域名HTTPS+DIRECT",
         `https://${probeDomain}/cdn-cgi/trace`,
         { node: "DIRECT", headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
-        env
+        env,
+        probeDomain
       );
       const caseB = await runHttpDiagCase(
         "B:域名HTTP+DIRECT",
         `http://${probeDomain}/cdn-cgi/trace`,
         { node: "DIRECT", headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
-        env
+        env,
+        probeDomain
       );
       const caseC = await runHttpDiagCase(
         `C:IP(${ipA})+正确Host`,
         `http://${ipA}/cdn-cgi/trace`,
         { node: "DIRECT", headers: { Host: probeDomain, "User-Agent": probe.DEFAULT_SAFARI_UA } },
-        env
+        env,
+        probeDomain
       );
       const caseD = await runHttpDiagCase(
         `D:IP(${ipA})+无Host`,
         `http://${ipA}/cdn-cgi/trace`,
         { node: "DIRECT", headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
-        env
+        env,
+        probeDomain
       );
       const caseE = await runHttpDiagCase(
         `E:IP(${ipA})+错误Host`,
         `http://${ipA}/cdn-cgi/trace`,
         { node: "DIRECT", headers: { Host: "invalid-cf-probe.invalid", "User-Agent": probe.DEFAULT_SAFARI_UA } },
-        env
+        env,
+        probeDomain
       );
       const caseF = await runHttpDiagCase(
         `F:IP(${ipA})HTTPS+证书校验`,
@@ -2139,18 +2436,20 @@
         env
       );
 
-      // Native inline HTTP/HTTPS proxy node diagnostics & strict negative isolation controls
+      // Full isolation & A / B / Neg / Recover A matrix for http-node
       const caseG1 = await runHttpDiagCase(
-        `G1:HTTP节点80(${ipA})`,
+        `G1:HTTP节点(${ipA})`,
         `http://${probeDomain}/cdn-cgi/trace`,
         { node: probe.buildInlineHttpNode(ipA), headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
-        env
+        env,
+        probeDomain
       );
       const caseG1IpB = await runHttpDiagCase(
-        `G1b:HTTP节点80(${ipB})`,
+        `G1b:HTTP节点(${ipB})`,
         `http://${probeDomain}/cdn-cgi/trace`,
         { node: probe.buildInlineHttpNode(ipB), timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
-        env
+        env,
+        probeDomain
       );
       const caseG1Neg = await runHttpDiagCase(
         `G1-Neg:HTTP节点(${NEGATIVE_CONTROL_IP})`,
@@ -2158,43 +2457,51 @@
         { node: probe.buildInlineHttpNode(NEGATIVE_CONTROL_IP), timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
         env
       );
-      const caseG1NamedNeg = await runHttpDiagCase(
-        `G1-NamedNeg:命名HTTP(${NEGATIVE_CONTROL_IP})`,
+      const caseG1Recover = await runHttpDiagCase(
+        `G1r:HTTP节点恢复(${ipA})`,
         `http://${probeDomain}/cdn-cgi/trace`,
-        { node: `DiagHttp = ${probe.buildInlineHttpNode(NEGATIVE_CONTROL_IP)}`, timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
-        env
+        { node: probe.buildInlineHttpNode(ipA), headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env,
+        probeDomain
       );
+
+      // HTTPS-node matrix
       const caseG2 = await runHttpDiagCase(
         `G2:HTTPS节点(${ipA})`,
         `http://${probeDomain}/cdn-cgi/trace`,
         { node: probe.buildInlineHttpsNode(ipA, probeDomain), timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
-        env
+        env,
+        probeDomain
       );
       const caseG2Empty = await runHttpDiagCase(
         `G2e:HTTPS节点空凭据(${ipA})`,
         `http://${probeDomain}/cdn-cgi/trace`,
         { node: `https, ${ipA}, 443, "", "", sni=${probeDomain}, skip-cert-verify=false`, timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
-        env
+        env,
+        probeDomain
       );
-      const caseG2Min = await runHttpDiagCase(
-        `G2m:HTTPS精简3参(${ipA})`,
-        `http://${probeDomain}/cdn-cgi/trace`,
-        { node: `https, ${ipA}, 443`, timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
-        env
-      );
+      const httpsDescriptor = !hasHttpsTrace(caseG2) && hasHttpsTrace(caseG2Empty)
+        ? (ip, sni) => `https, ${ip}, 443, "", "", sni=${sni}, skip-cert-verify=false`
+        : probe.buildInlineHttpsNode;
       const caseG3 = await runHttpDiagCase(
-        `G3:HTTPS节点错SNI负对照`,
+        `G3:HTTPS节点错SNI`,
         `http://${probeDomain}/cdn-cgi/trace`,
-        { node: probe.buildInlineHttpsNode(ipA, "invalid-cf-sni.invalid"), timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        { node: httpsDescriptor(ipA, "invalid-cf-sni.invalid"), timeout: 3000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
         env
       );
+      const tlsControls = [];
+      let tlsMatrixVerified = false;
+      if ((hasHttpsTrace(caseG2) || hasHttpsTrace(caseG2Empty)) && probe.isCertificateControlFailure(caseG3)) {
+        const url = `http://${probeDomain}/cdn-cgi/trace`;
+        const headers = { "User-Agent": probe.DEFAULT_SAFARI_UA, Connection: "close" };
+        const tlsNeg = await runHttpDiagCase("G2-Neg:HTTPS节点负IP", url,
+          { node: httpsDescriptor(NEGATIVE_CONTROL_IP, probeDomain), timeout: 2500, headers }, env);
+        const tlsRecover = await runHttpDiagCase("G2r:HTTPS节点恢复", url,
+          { node: httpsDescriptor(ipA, probeDomain), timeout: 3000, headers }, env, probeDomain);
+        tlsControls.push(tlsNeg, tlsRecover);
+        tlsMatrixVerified = probe.isTransportControlFailure(tlsNeg) && hasHttpsTrace(tlsRecover);
+      }
 
-      const caseB2 = await runHttpDiagCase(
-        `Ctrl:IP_B(${ipB})+Host`,
-        `http://${ipB}/cdn-cgi/trace`,
-        { node: "DIRECT", headers: { Host: probeDomain, "User-Agent": probe.DEFAULT_SAFARI_UA } },
-        env
-      );
       const negCtrl = await runHttpDiagCase(
         `Neg:${NEGATIVE_CONTROL_IP}`,
         `http://${NEGATIVE_CONTROL_IP}/cdn-cgi/trace`,
@@ -2202,11 +2509,21 @@
         env
       );
 
-      const hostConclusion = diagnoseHostAndTlsBehavior(caseC, caseD, caseE, caseG1, caseG1Neg, caseG2, caseG2Empty, caseG3);
-      const negPassed = !negCtrl.ok;
+      const hostConclusion = diagnoseHostAndTlsBehavior(
+        caseC,
+        caseD,
+        caseE,
+        caseG1,
+        caseG1Neg,
+        caseG1Recover,
+        caseG2,
+        caseG3,
+        tlsMatrixVerified
+      );
+      const negPassed = probe.isTransportControlFailure(negCtrl);
 
       const lines = [
-        `Loon: ${rt.loonInfo.raw || "未知"} | 模式: ${rt.configSummary.runningModelLabel} | Store=${storeOk}`,
+        `Loon: ${rt.loonInfo.raw || "未知"} | 路由: ${rt.configSummary.runningModelLabel} | Store=${storeOk} | clearTimeout=${rt.hasClearTimeout}`,
         `DNS(${probeDomain}): status=${dnsResult.status} A=${dnsResult.addresses.join(",") || "无"} AAAA=${dnsResult.ipv6Count || 0} cache=${dnsResult.fromCache} srv=${dnsResult.server || "-"}`,
         `结论: ${hostConclusion}`,
         summarizeCaseLine(cidrRuleCheck),
@@ -2220,24 +2537,21 @@
         summarizeCaseLine(caseG1),
         summarizeCaseLine(caseG1IpB),
         summarizeCaseLine(caseG1Neg),
-        summarizeCaseLine(caseG1NamedNeg),
+        summarizeCaseLine(caseG1Recover),
         summarizeCaseLine(caseG2),
         summarizeCaseLine(caseG2Empty),
-        summarizeCaseLine(caseG2Min),
         summarizeCaseLine(caseG3),
-        summarizeCaseLine(caseB2),
-        `[Neg:${NEGATIVE_CONTROL_IP}] ${negPassed ? "预期失败(" + negCtrl.errorType + ")" : "⚠️意外连通，可能存在上游透明代理"}`,
+        ...tlsControls.map(summarizeCaseLine),
+        `[Neg:${NEGATIVE_CONTROL_IP}] ${negPassed ? "预期失败(" + negCtrl.errorType + ")" : "未达预期(" + (negCtrl.status || negCtrl.errorType) + ")"}`,
       ];
 
       lines.forEach((line) => console.log(`[CF-Diagnose] ${line}`));
 
       const notifyBody = [
-        `测速域: ${probeDomain} | Neg: ${negPassed ? "正常拦截" : "意外连通"}`,
+        `测速域: ${probeDomain} | Neg: ${negPassed ? "预期连接失败" : "未达预期"}`,
         `DNS: ${dnsResult.status}${dnsResult.addresses.length ? " (" + dnsResult.addresses.join(",") + ")" : ""}`,
-        `C/D/E(http://<IP>): ${caseC.status || caseC.errorType} / ${caseD.status || caseD.errorType} / ${caseE.status || caseE.errorType}`,
-        `G1(http节点 ipA/ipB/Neg): ${caseG1.ok ? "HTTP " + caseG1.status : caseG1.errorType} / ${caseG1IpB.ok ? "HTTP " + caseG1IpB.status : caseG1IpB.errorType} / ${caseG1Neg.ok ? "⚠️通(" + caseG1Neg.status + ")" : caseG1Neg.errorType}`,
-        `G2/G2e/G2m(https节点): ${caseG2.status || caseG2.errorType} / ${caseG2Empty.status || caseG2Empty.errorType} / ${caseG2Min.status || caseG2Min.errorType}`,
-        `G3(错SNI): ${caseG3.ok ? "⚠️未拦" : caseG3.errorType} | F(直连TLS): ${caseF.errorType || caseF.status}`,
+        `G1(http节点 A/B/Neg/恢复): ${caseG1.status || caseG1.errorType} / ${caseG1IpB.status || caseG1IpB.errorType} / ${caseG1Neg.ok ? "⚠️通" : caseG1Neg.errorType} / ${caseG1Recover.status || caseG1Recover.errorType}`,
+        `G2/G3(443原生正/错SNI): ${caseG2.status || caseG2.errorType} / ${caseG3.errorType || caseG3.status}`,
         hostConclusion,
       ]
         .filter(Boolean)
@@ -2258,19 +2572,19 @@
         storeOk,
         dnsResult,
         cidrRuleCheck,
-        cases: { caseA, caseB, caseC, caseD, caseE, caseF, caseG1, caseG1IpB, caseG1Neg, caseG1NamedNeg, caseG2, caseG2Empty, caseG2Min, caseG3, direct1111, caseB2, negCtrl },
+        cases: { caseA, caseB, caseC, caseD, caseE, caseF, caseG1, caseG1IpB, caseG1Neg, caseG1Recover, caseG2, caseG2Empty, caseG3, tlsControls, direct1111, negCtrl },
         negPassed,
         hostConclusion,
         lines,
         notification: {
           title: "CF Optimizer 网络能力诊断完成",
-          subtitle: `Neg=${negPassed ? "正常拦截" : "异常连通"} | C=${caseC.status || caseC.errorType} | G2=${caseG2.status || caseG2.errorType}`,
+          subtitle: `G1=${caseG1.status || caseG1.errorType} | G1Neg=${caseG1Neg.ok ? "异常" : caseG1Neg.errorType} | G2=${caseG2.status || caseG2.errorType}`,
           body: notifyBody,
-          attach: params.sampleRule ? { clipboard: params.sampleRule, openUrl: "loon://editconfig" } : null,
+          attach: null,
         },
         donePayload: {
           title: "网络能力诊断完成",
-          content: `DNS=${dnsResult.status} | C=${caseC.status || caseC.errorType} | G2=${caseG2.status || caseG2.errorType} | Neg=${negPassed ? "拦截" : "异常"}`,
+          content: `DNS=${dnsResult.status} | G1=${caseG1.status || caseG1.errorType} | G1Neg=${caseG1Neg.errorType || caseG1Neg.status} | G2=${caseG2.status || caseG2.errorType}`,
           htmlMessage,
         },
       };
@@ -2290,21 +2604,66 @@
   const _mod_poc = (function () {
     /**
      * Diagnostic / Proof-of-Concept runner for Loon CF Optimizer.
-     * Invoked by CFOptimizer.plugin ("CF Optimizer · 网络能力诊断") and CFOptimizerPoC.plugin.
      */
 
     const utils = _mod_utils;
     const configMod = _mod_config;
     const runtime = _mod_runtime;
     const diagnose = _mod_diagnose;
+    const { SNAPSHOT_META } = _mod_cloudflare_ipv4;
+
+    const CUSTOM_HOST = "cloudflare.com";
+    const CUSTOM_SCRIPT_URL = "https://raw.githubusercontent.com/cocktai1/Rules/refs/heads/main/Loon/Scripts/cf_optimizer_custom_poc.js";
+
+    async function runCustomPoc(raw, ipA, ipB, env) {
+      const entries = utils.buildCidrMatcher(SNAPSHOT_META.cidrs);
+      if (ipA === ipB || [ipA, ipB].some((ip) => !utils.isValidCloudflareIPv4(ip, entries))) {
+        return { title: "Custom JS 参数无效", content: "请填写两个不同的 Cloudflare 公网 IPv4 地址。" };
+      }
+      const lock = runtime.acquireRunLock(env);
+      if (!lock) return { title: "已有探测任务正在运行", content: "等待该任务结束后再运行 Custom JS 对照。" };
+
+      try {
+        const scriptPath = utils.parseBool(raw.custom_local, false) ? "cf_optimizer_custom_poc.js" : CUSTOM_SCRIPT_URL;
+        const trials = [
+          ["HTTP 正对照", ipA, 80, ""],
+          ["TLS 正对照 A", ipA, 443, CUSTOM_HOST],
+          ["TLS 错 SNI", ipA, 443, "invalid-cf-sni.invalid"],
+          ["TLS 负 IP", "192.0.2.1", 443, CUSTOM_HOST],
+          ["TLS 对照 B", ipB, 443, CUSTOM_HOST],
+          ["TLS 恢复 A", ipA, 443, CUSTOM_HOST],
+        ];
+        const lines = [];
+        for (const [label, ip, port, sni] of trials) {
+          const tls = sni ? `,sni=${sni},skip-cert-verify=false` : "";
+          const node = `custom,${ip},${port},script-path=${scriptPath}${tls}`;
+          console.log(`[CF-Custom/Generic] 开始 ${label} ${ip}:${port}`);
+          const result = await runtime.httpRequest("get", {
+            url: `http://${CUSTOM_HOST}/cdn-cgi/trace`, node, timeout: 3000,
+            headers: { Connection: "close", "Cache-Control": "no-cache" },
+          }, env);
+          const resultLabel = result.ok ? `通用回调收到 HTTP ${result.status}（意外，检查是否回退）` : result.errorType;
+          const line = `${label} ${ip}:${port} · ${resultLabel} · ${result.latencyMs}ms`;
+          console.log(`[CF-Custom/Generic] ${line}`);
+          lines.push(line);
+        }
+        const title = "Custom JS 会话探针";
+        const content = "在 Loon 日志按 [CF-Custom] 对照 TCP、TLS、响应头和关闭事件。通用回调仅记录触发请求的结果。";
+        const html = [content, ...lines].map((line) => `<div>${utils.escapeHtml(line)}</div>`).join("");
+        return { title, content, htmlMessage: html };
+      } finally {
+        runtime.releaseRunLock(lock, env);
+      }
+    }
 
     async function runPoc(rawArg = typeof $argument !== "undefined" ? $argument : undefined, env = globalThis) {
       const finish = runtime.createSingleDone(env);
       try {
         const raw = typeof rawArg === "object" && rawArg !== null ? rawArg : {};
-        const domain = utils.normalizeDomain(configMod.cleanText(raw.domain, "")) || "cloudflare.com";
+        const domainList = utils.parseDomainList(configMod.cleanText(raw.domain, ""), 5);
+        const domain = domainList.validDomains[0] || "cloudflare.com";
         const explicitProbeDomain = utils.normalizeDomain(configMod.cleanText(raw.probe_domain, ""));
-        const probeDomain = explicitProbeDomain || configMod.DEFAULT_PROBE_DOMAIN;
+        const probeDomain = explicitProbeDomain || domain;
 
         const currentList = configMod.parseIpList(raw.current_ip).validIps;
         const ipA = utils.isValidIPv4(configMod.cleanText(raw.ip_a, ""))
@@ -2316,7 +2675,13 @@
 
         const rawDebug = raw.debug;
         const debug = utils.parseBool(configMod.isPlaceholder(rawDebug) ? true : rawDebug, true);
-        const sampleRule = `${domain} = "${ipA},${ipB}"`;
+
+        if (raw.test === "custom") {
+          const result = await runCustomPoc(raw, ipA, ipB, env);
+          runtime.postNotification(result.title, "Loon 网络能力诊断", result.content, null, env);
+          finish(result);
+          return result;
+        }
 
         const diag = await diagnose.runNetworkDiagnostics(
           {
@@ -2324,7 +2689,6 @@
             probeDomain,
             ipA,
             ipB,
-            sampleRule,
           },
           env
         );
