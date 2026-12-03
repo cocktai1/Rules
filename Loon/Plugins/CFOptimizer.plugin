@@ -5,13 +5,13 @@
 #!icon = https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Cloudflare.png
 #!system = iOS,iPadOS
 #!loon_version = 3.5.1(983)
-#!date = 2026-12-04 (v3.1.0)
+#!date = 2026-12-04 (v3.1.1)
 #!tag = 工具,网络优化
 
 [Argument]
 domain = input,"",type=string,tag=Host 映射域名(可多填),desc=必填：用于生成 [Host] 映射规则的目标域名（逗号或空格分隔多个纯域名，已与测速域名解耦）
 probe_domain = input,"cloudflare.com",type=string,tag=测速域名,desc=默认 cloudflare.com 用于初筛。生成正式映射时填写实际业务域名，与 Host 映射域名一致
-probe_mode = select,"http-node","http-direct","https-node",type=string,tag=探测方式,desc=http-node=HTTP 80 初筛；http-direct=IP 直连诊断；https-node=实验性 TLS 443（须通过正负对照）
+probe_mode = select,"http-node","http-direct","https-node",type=string,tag=探测方式,desc=http-node=HTTP 80 初筛；http-direct=IP 直连诊断；https-node=实验性 TLS 443，正对照不通时尝试 HTTP 80 初筛
 mode = select,"balanced","quick","deep",type=string,tag=优选模式,desc=quick(24候选)/balanced(48候选)/deep(96候选)
 top = select,1,2,3,5,type=number,tag=候选 IP 数量,desc=默认单 IP，便于确认业务实际连接的地址
 trial_mapping = switch,false,type=boolean,tag=生成单 IP 手动试用规则,desc=可选：将尚未通过业务验证的首选 IP 生成单域名试用规则，仅用于手动对照
