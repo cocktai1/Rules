@@ -291,23 +291,30 @@
   const _mod_config = (function () {
     /**
      * Argument normalization and optimization mode presets.
-     * Handles Loon script_v2 object arguments, command strings, and edge cases safely.
+     * Decouples Host mappingDomain from probeDomain; zero proxy-node or credential inputs.
      */
 
     const utils = _mod_utils;
+
+    const DEFAULT_PROBE_DOMAIN = "cloudflare.com";
+    const VALID_ACTIONS = new Set(["optimize", "diagnose", "view-last", "clear-history", "update-cidrs"]);
+    const VALID_PROBE_MODES = new Set(["auto", "http-direct", "https-node"]);
 
     const MODE_PRESETS = {
       quick: {
         name: "quick",
         label: "快速模式",
         candidateCount: 24,
-        coarseConcurrency: 4,
+        preflightCount: 4,
+        preflightConcurrency: 2,
+        coarseConcurrency: 3,
         coarseKeep: 8,
         stabilityRounds: 2,
+        stabilityConcurrency: 2,
         throughputTop: 3,
         downloadBytes: 512 * 1024,
-        coarseTimeoutMs: 2800,
-        stabilityTimeoutMs: 3200,
+        coarseTimeoutMs: 3000,
+        stabilityTimeoutMs: 3500,
         throughputTimeoutMs: 8000,
         maxRequests: 80,
         trafficBudgetBytes: 5 * 1024 * 1024,
@@ -317,13 +324,16 @@
         name: "balanced",
         label: "均衡模式",
         candidateCount: 48,
-        coarseConcurrency: 5,
+        preflightCount: 5,
+        preflightConcurrency: 2,
+        coarseConcurrency: 4,
         coarseKeep: 12,
         stabilityRounds: 3,
+        stabilityConcurrency: 3,
         throughputTop: 5,
         downloadBytes: 1024 * 1024,
-        coarseTimeoutMs: 3000,
-        stabilityTimeoutMs: 3500,
+        coarseTimeoutMs: 3200,
+        stabilityTimeoutMs: 3600,
         throughputTimeoutMs: 10000,
         maxRequests: 160,
         trafficBudgetBytes: 10 * 1024 * 1024,
@@ -333,22 +343,22 @@
         name: "deep",
         label: "深度模式",
         candidateCount: 96,
-        coarseConcurrency: 6,
+        preflightCount: 6,
+        preflightConcurrency: 2,
+        coarseConcurrency: 5,
         coarseKeep: 20,
         stabilityRounds: 5,
+        stabilityConcurrency: 3,
         throughputTop: 8,
         downloadBytes: 1024 * 1024,
-        coarseTimeoutMs: 3200,
-        stabilityTimeoutMs: 3800,
+        coarseTimeoutMs: 3500,
+        stabilityTimeoutMs: 4000,
         throughputTimeoutMs: 12000,
         maxRequests: 320,
         trafficBudgetBytes: 16 * 1024 * 1024,
         timeBudgetMs: 255000,
       },
     };
-
-    const VALID_ACTIONS = new Set(["optimize", "view-last", "clear-history", "update-cidrs"]);
-    const VALID_ROLES = new Set(["auto", "uplink", "downlink", "both"]);
 
     function isPlaceholder(value) {
       if (typeof value !== "string") return false;
@@ -411,7 +421,7 @@
       return { action: "optimize", fields: {} };
     }
 
-    function parseCustomIps(rawText) {
+    function parseIpList(rawText) {
       const text = cleanText(rawText, "");
       if (!text) return { tokens: [], validIps: [], invalidTokens: [] };
       const tokens = Array.from(new Set(text.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean)));
@@ -424,11 +434,23 @@
       return { tokens, validIps, invalidTokens };
     }
 
+    function extractUrlHost(urlText) {
+      const m = String(urlText || "").match(/^https?:\/\/([^/:]+)(?::\d+)?(?:\/.*)?$/i);
+      return m ? utils.normalizeDomain(m[1]) : "";
+    }
+
     function parseConfig(rawArg) {
       const { action, fields } = normalizeRawArgument(rawArg);
 
       const rawDomain = cleanText(fields.domain, "");
-      const domain = utils.normalizeDomain(rawDomain);
+      const mappingDomain = utils.normalizeDomain(rawDomain);
+
+      const rawProbeDomain = cleanText(fields.probe_domain, "");
+      const parsedProbeDomain = utils.normalizeDomain(rawProbeDomain);
+      const probeDomainInvalid = Boolean(rawProbeDomain && !parsedProbeDomain);
+
+      const requestedProbeMode = cleanText(fields.probe_mode, "auto").toLowerCase();
+      const probeMode = VALID_PROBE_MODES.has(requestedProbeMode) ? requestedProbeMode : "auto";
 
       const requestedMode = cleanText(fields.mode, "balanced").toLowerCase();
       const mode = Object.prototype.hasOwnProperty.call(MODE_PRESETS, requestedMode) ? requestedMode : "balanced";
@@ -436,29 +458,39 @@
 
       const top = utils.boundedInt(cleanText(fields.top, "3"), 3, 1, 5);
       const history = utils.parseBool(isPlaceholder(fields.history) ? true : fields.history, true);
-      const speed = utils.parseBool(isPlaceholder(fields.speed) ? true : fields.speed, true);
+      const speed = utils.parseBool(isPlaceholder(fields.speed) ? false : fields.speed, false);
       const dnsLookup = utils.parseBool(isPlaceholder(fields.dns_lookup) ? false : fields.dns_lookup, false);
       const hostFormat = cleanText(fields.host_format, "line").toLowerCase() === "section" ? "section" : "line";
       const useInProxy = utils.parseBool(isPlaceholder(fields.use_in_proxy) ? false : fields.use_in_proxy, false);
+
       const rawDebug = fields.verbose_log !== undefined ? fields.verbose_log : fields.debug;
       const debug = utils.parseBool(isPlaceholder(rawDebug) ? false : rawDebug, false);
 
-      const currentIpRaw = cleanText(fields.current_ip, "");
-      const currentIp = utils.isValidIPv4(currentIpRaw) ? currentIpRaw : "";
-      const customIpsParsed = parseCustomIps(fields.custom_ips);
+      const currentIpsParsed = parseIpList(fields.current_ip);
+      const customIpsParsed = parseIpList(fields.custom_ips);
 
       const probeUrlRaw = cleanText(fields.probe_url, "");
-      const probeUrl = utils.normalizeProbeUrl(probeUrlRaw);
-      const probeUrlInvalid = Boolean(probeUrlRaw && !probeUrl);
+      const probeUrlNormalized = utils.normalizeProbeUrl(probeUrlRaw);
+      const probeUrlHttpsUnsupported = Boolean(
+        probeUrlNormalized && probeUrlNormalized.toLowerCase().startsWith("https://")
+      );
+      const probeUrl = probeUrlHttpsUnsupported ? "" : probeUrlNormalized;
+      const probeUrlInvalid = Boolean(probeUrlRaw && !probeUrlNormalized);
+      const probeUrlHost = probeUrl ? extractUrlHost(probeUrl) : "";
 
-      const nodeTemplate = cleanText(fields.node_template, "");
-      const rawRole = cleanText(fields.endpoint_role, "auto").toLowerCase();
-      const endpointRole = VALID_ROLES.has(rawRole) ? rawRole : "auto";
+      // Explicitly decoupled: probeDomain NEVER defaults to user's Host mappingDomain.
+      const effectiveProbeDomain = parsedProbeDomain || probeUrlHost || DEFAULT_PROBE_DOMAIN;
 
       return {
         action,
         rawDomain,
-        domain,
+        domain: mappingDomain,
+        mappingDomain,
+        rawProbeDomain,
+        probeDomain: effectiveProbeDomain,
+        explicitProbeDomain: parsedProbeDomain,
+        probeDomainInvalid,
+        probeMode,
         mode,
         preset,
         top,
@@ -468,24 +500,29 @@
         hostFormat,
         useInProxy,
         debug,
-        currentIpRaw,
-        currentIp,
+        currentIpRaw: cleanText(fields.current_ip, ""),
+        currentIps: currentIpsParsed.validIps,
+        currentIp: currentIpsParsed.validIps[0] || "",
+        invalidCurrentIps: currentIpsParsed.invalidTokens,
         customIps: customIpsParsed.validIps,
         invalidCustomIps: customIpsParsed.invalidTokens,
         probeUrlRaw,
         probeUrl,
+        probeUrlHost,
         probeUrlInvalid,
-        nodeTemplate,
-        endpointRole,
+        probeUrlHttpsUnsupported,
       };
     }
 
     return {
+      DEFAULT_PROBE_DOMAIN,
       MODE_PRESETS,
       VALID_ACTIONS,
-      VALID_ROLES,
+      VALID_PROBE_MODES,
       isPlaceholder,
       cleanText,
+      parseIpList,
+      extractUrlHost,
       parseConfig,
     };
   })();
@@ -494,7 +531,7 @@
   const _mod_runtime = (function () {
     /**
      * Loon Script API adapter, runtime capability detection, safe HTTP & DNS wrappers,
-     * single-settlement guards, memory release, and persistent-store locking.
+     * single-settlement guards, strict TLS safety defaults, and persistent-store locking.
      */
 
     const utils = _mod_utils;
@@ -547,16 +584,13 @@
             summary.runningModel === 1 ? "分流模式" :
             summary.runningModel === 2 ? "全局代理" : "未知";
         }
-        // Hash SSID locally for storage bucketing; never store or transmit plaintext SSID.
         if (typeof parsed.ssid === "string" && parsed.ssid.trim()) {
           summary.hasWifiSsid = true;
           summary.networkScope = `wifi_${fnv1aHash(parsed.ssid.trim())}`;
         } else if (summary.runningModel !== null) {
           summary.networkScope = "nonwifi";
         }
-      } catch (error) {
-        // Do not fail runtime if $config.getConfig() is restricted or malformed
-      }
+      } catch (error) {}
       return summary;
     }
 
@@ -600,6 +634,14 @@
       }
     }
 
+    function saveDebugPref(enabled, env) {
+      safeStoreWrite(enabled ? "1" : "0", DEBUG_PREF_KEY, env);
+    }
+
+    function readDebugPref(env) {
+      return safeStoreRead(DEBUG_PREF_KEY, env) === "1";
+    }
+
     function acquireRunLock(env, now = Date.now()) {
       const raw = safeStoreRead(LOCK_KEY, env);
       if (raw) {
@@ -613,7 +655,6 @@
       const token = `${now}-${Math.random().toString(36).slice(2, 10)}`;
       const payload = JSON.stringify({ token, createdAt: now, expiresAt: now + LOCK_TTL_MS });
       if (!safeStoreWrite(payload, LOCK_KEY, env)) {
-        // Allow execution if persistentStore is unavailable, but still verify token when store works
         const rt = detectRuntime(env);
         return rt.hasPersistentStore ? null : { token, ephemeral: true };
       }
@@ -662,11 +703,20 @@
     }
 
     /**
-     * Execute an HTTP request via Loon $httpClient with:
-     * - Single-settlement guard (ignores duplicate or late callbacks)
-     * - Explicit timeout fallback watchdog
-     * - Auto-redirect disabled by default to prevent cross-IP/DNS pollution
-     * - Immediate memory release when retainBody is false
+     * Redact UUIDs or long credential-like tokens from diagnostic strings.
+     */
+    function redactSensitiveText(text) {
+      return String(text || "")
+        .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "[UUID]")
+        .replace(/(?:Bearer|Token|Authorization)[:=\s]+[^\s,;]+/gi, "[REDACTED]");
+    }
+
+    /**
+     * Execute an HTTP request via Loon $httpClient with strict security defaults:
+     * - insecure: false (Loon defaults insecure to true, so this MUST be explicit!)
+     * - auto-redirect: false (prevents DNS/IP cross-pollution)
+     * - auto-cookie: false (stateless candidate probes)
+     * - Single-settlement guard + JS timeout watchdog + immediate memory release
      */
     function httpRequest(method, options, env, config = {}) {
       const g = env || globalThis;
@@ -694,14 +744,14 @@
         const reqOptions = {
           ...options,
           timeout: timeoutMs,
-          "auto-redirect": options && options["auto-redirect"] !== undefined ? options["auto-redirect"] : false,
+          "auto-redirect": false,
+          "auto-cookie": false,
+          insecure: false,
         };
 
         let settled = false;
         const startedAt = Date.now();
 
-        // Note: JS timer cannot abort native Loon socket I/O, so it serves as a deadline guard
-        // while in-flight tracking prevents overloading Loon's HTTP queue.
         const timer = setTimeout(() => {
           if (settled) return;
           settled = true;
@@ -735,7 +785,7 @@
               resolve({
                 ok: false,
                 errorType: classifyHttpError(error),
-                errorMessage: String(error && error.message ? error.message : error),
+                errorMessage: redactSensitiveText(error && error.message ? error.message : error),
                 status,
                 headers,
                 body: "",
@@ -769,7 +819,7 @@
           resolve({
             ok: false,
             errorType: classifyHttpError(err),
-            errorMessage: String(err && err.message ? err.message : err),
+            errorMessage: redactSensitiveText(err && err.message ? err.message : err),
             status: 0,
             headers: {},
             body: "",
@@ -780,125 +830,174 @@
       });
     }
 
-    function extractIpv4FromDnsResult(result) {
-      if (!result) return [];
-      let list = [];
-      if (Array.isArray(result)) {
-        list = result;
-      } else if (typeof result === "object") {
-        if (Array.isArray(result.addresses)) list = result.addresses;
-        else if (Array.isArray(result.ips)) list = result.ips;
-        else if (Array.isArray(result.data)) list = result.data;
-        else if (Array.isArray(result.records)) list = result.records;
-        else if (typeof result.address === "string") list = [result.address];
-      } else if (typeof result === "string") {
-        list = result.split(/[\s,;]+/);
+    /**
+     * Parse official Loon $dns.query result:
+     * { domain, protocol, server, fromCache, answers: [{ name, type, value, ttl }, ...] }
+     */
+    function extractDnsRecords(result) {
+      const ipv4s = [];
+      const ipv6s = [];
+      const cnames = [];
+      const otherValues = [];
+
+      if (!result || typeof result !== "object" || !Array.isArray(result.answers)) {
+        return { validShape: false, ipv4s, ipv6s, cnames, totalAnswers: 0 };
       }
 
-      const ips = [];
-      for (const item of list) {
-        if (typeof item === "string") {
-          const clean = item.trim();
-          if (utils.isValidIPv4(clean)) ips.push(clean);
-        } else if (item && typeof item === "object") {
-          const candidate = String(item.ip || item.address || item.data || "").trim();
-          if (utils.isValidIPv4(candidate)) ips.push(candidate);
+      for (const item of result.answers) {
+        if (!item || typeof item !== "object") continue;
+        const type = String(item.type || "").trim().toUpperCase();
+        const value = typeof item.value === "string" ? item.value.trim() : "";
+        if (!value) continue;
+
+        if (type === "A") {
+          if (utils.isValidIPv4(value)) ipv4s.push(value);
+          else otherValues.push(value);
+        } else if (type === "AAAA") {
+          ipv6s.push(value);
+        } else if (type === "CNAME") {
+          cnames.push(value);
+        } else if (!type && utils.isValidIPv4(value)) {
+          ipv4s.push(value);
         }
       }
-      return Array.from(new Set(ips));
+
+      return {
+        validShape: true,
+        ipv4s: Array.from(new Set(ipv4s)),
+        ipv6s: Array.from(new Set(ipv6s)),
+        cnames: Array.from(new Set(cnames)),
+        totalAnswers: result.answers.length,
+      };
     }
 
-    function summarizeDnsRaw(result) {
-      if (result === null || result === undefined) return String(result);
-      if (Array.isArray(result)) return `Array(${result.length})`;
-      if (typeof result === "object") {
-        const keys = Object.keys(result).slice(0, 8).join(",");
-        return `Object{${keys}}`;
-      }
-      return `${typeof result}(${String(result).slice(0, 40)})`;
-    }
-
-    function runSingleDnsCall(queryFn, arg, timeoutMs) {
+    /**
+     * Query Loon's native $dns.query (Build >= 988) using strict object options.
+     */
+    function dnsQuery(domain, env, timeoutMs = 3000) {
+      const g = env || globalThis;
       return new Promise((resolve) => {
+        if (!g.$dns || typeof g.$dns.query !== "function") {
+          resolve({
+            ok: false,
+            status: "unavailable",
+            reason: "dns-api-unavailable",
+            rawError: "",
+            addresses: [],
+            ipv6Count: 0,
+            cnames: [],
+            fromCache: false,
+            server: "",
+            protocol: "",
+            totalAnswers: 0,
+          });
+          return;
+        }
+
+        const boundedTimeout = utils.boundedInt(timeoutMs, 3000, 500, 10000);
         let settled = false;
         const timer = setTimeout(() => {
           if (settled) return;
           settled = true;
-          resolve({ ok: false, reason: "dns-timeout", addresses: [], rawShape: "timeout" });
-        }, timeoutMs);
+          resolve({
+            ok: false,
+            status: "timeout",
+            reason: "dns-timeout",
+            rawError: "JS_WATCHDOG_TIMEOUT",
+            addresses: [],
+            ipv6Count: 0,
+            cnames: [],
+            fromCache: false,
+            server: "",
+            protocol: "",
+            totalAnswers: 0,
+          });
+        }, boundedTimeout + 250);
 
         try {
-          queryFn(arg, (error, result) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            if (error) {
+          g.$dns.query(
+            {
+              domain,
+              protocol: "auto",
+              timeout: boundedTimeout,
+            },
+            (error, result) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+
+              if (error) {
+                const rawError = redactSensitiveText(error && error.message ? error.message : error);
+                resolve({
+                  ok: false,
+                  status: String(rawError).toUpperCase().includes("TIMEOUT") ? "timeout" : "error",
+                  reason: `dns-error:${rawError}`,
+                  rawError,
+                  addresses: [],
+                  ipv6Count: 0,
+                  cnames: [],
+                  fromCache: false,
+                  server: "",
+                  protocol: "",
+                  totalAnswers: 0,
+                });
+                return;
+              }
+
+              const parsed = extractDnsRecords(result);
+              if (!parsed.validShape) {
+                resolve({
+                  ok: false,
+                  status: "invalid-shape",
+                  reason: "dns-invalid-shape",
+                  rawError: "",
+                  addresses: [],
+                  ipv6Count: 0,
+                  cnames: [],
+                  fromCache: false,
+                  server: "",
+                  protocol: "",
+                  totalAnswers: 0,
+                });
+                return;
+              }
+
+              const hasAddresses = parsed.ipv4s.length > 0;
               resolve({
-                ok: false,
-                reason: String(error && error.message ? error.message : error),
-                addresses: [],
-                rawShape: "error",
+                ok: hasAddresses,
+                status: hasAddresses ? "ok" : "no-a-record",
+                reason: hasAddresses ? "" : parsed.ipv6s.length > 0 ? "dns-only-aaaa" : "dns-no-a-record",
+                rawError: "",
+                addresses: parsed.ipv4s,
+                ipv6Count: parsed.ipv6s.length,
+                cnames: parsed.cnames,
+                fromCache: Boolean(result.fromCache),
+                server: String(result.server || ""),
+                protocol: String(result.protocol || ""),
+                totalAnswers: parsed.totalAnswers,
               });
-              return;
             }
-            const ipv4s = extractIpv4FromDnsResult(result);
-            resolve({
-              ok: ipv4s.length > 0,
-              reason: ipv4s.length > 0 ? "" : "dns-empty",
-              addresses: ipv4s,
-              server: result && typeof result === "object" ? result.server || "" : "",
-              protocol: result && typeof result === "object" ? result.protocol || "" : "",
-              rawShape: summarizeDnsRaw(result),
-            });
-          });
+          );
         } catch (err) {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          const rawError = redactSensitiveText(err && err.message ? err.message : err);
           resolve({
             ok: false,
-            reason: String(err && err.message ? err.message : err),
+            status: "error",
+            reason: `dns-throw:${rawError}`,
+            rawError,
             addresses: [],
-            rawShape: "throw",
+            ipv6Count: 0,
+            cnames: [],
+            fromCache: false,
+            server: "",
+            protocol: "",
+            totalAnswers: 0,
           });
         }
       });
-    }
-
-    async function dnsQuery(domain, env, timeoutMs = 3000) {
-      const g = env || globalThis;
-      if (!g.$dns || typeof g.$dns.query !== "function") {
-        return { ok: false, reason: "dns-api-unavailable", addresses: [], form: "none", rawShape: "missing" };
-      }
-
-      const queryFn = g.$dns.query.bind(g.$dns);
-      const first = await runSingleDnsCall(queryFn, { domain }, timeoutMs);
-      if (first.ok) {
-        return { ...first, form: "{domain}" };
-      }
-
-      // Fallback for Loon builds expecting string argument $dns.query("example.com", cb)
-      if (first.reason === "dns-empty" || first.rawShape === "throw") {
-        const second = await runSingleDnsCall(queryFn, domain, Math.min(timeoutMs, 2000));
-        if (second.ok) {
-          return { ...second, form: "string" };
-        }
-        return {
-          ...second,
-          form: `{domain}->string`,
-          rawShape: `${first.rawShape} / ${second.rawShape}`,
-        };
-      }
-
-      return { ...first, form: "{domain}" };
-    }
-
-    function saveDebugPref(enabled, env) {
-      safeStoreWrite(enabled ? "1" : "0", DEBUG_PREF_KEY, env);
-    }
-
-    function readDebugPref(env) {
-      return safeStoreRead(DEBUG_PREF_KEY, env) === "1";
     }
 
     function postNotification(title, subtitle, body, attach, env) {
@@ -944,367 +1043,12 @@
       acquireRunLock,
       releaseRunLock,
       classifyHttpError,
+      redactSensitiveText,
       httpRequest,
+      extractDnsRecords,
       dnsQuery,
       postNotification,
       createSingleDone,
-    };
-  })();
-
-  // --- src/node-parser.js ---
-  const _mod_node_parser = (function () {
-    /**
-     * RFC-aware Loon single-node configuration parser and safe address rewriter.
-     * Handles quoted values, escaped chars, commas inside quotes (ALPN, ws-headers),
-     * duplicate keys, implicit SNI/Host preservation, and XHTTP split uplink/downlink.
-     * Never logs or persists node credentials (UUID / password).
-     */
-
-    const utils = _mod_utils;
-
-    const SUPPORTED_PROTOCOLS = new Set(["vless", "vmess", "trojan"]);
-    const VMESS_CIPHERS = new Set([
-      "auto",
-      "aes-128-gcm",
-      "chacha20-poly1305",
-      "none",
-      "zero",
-    ]);
-
-    /**
-     * Split a comma-separated Loon node string respecting double quotes and backslash escapes.
-     */
-    function splitRespectingQuotes(line) {
-      const tokens = [];
-      let current = "";
-      let inQuotes = false;
-      let escaped = false;
-
-      for (let i = 0; i < line.length; i += 1) {
-        const ch = line[i];
-        if (escaped) {
-          current += "\\" + ch;
-          escaped = false;
-          continue;
-        }
-        if (ch === "\\") {
-          escaped = true;
-          continue;
-        }
-        if (ch === '"') {
-          inQuotes = !inQuotes;
-          current += ch;
-          continue;
-        }
-        if (ch === "," && !inQuotes) {
-          tokens.push(current.trim());
-          current = "";
-          continue;
-        }
-        current += ch;
-      }
-      if (escaped) current += "\\";
-      if (inQuotes) {
-        return { ok: false, error: "节点配置存在未闭合的双引号", tokens: [] };
-      }
-      if (current.trim() !== "" || tokens.length > 0) {
-        tokens.push(current.trim());
-      }
-      return { ok: true, tokens };
-    }
-
-    function unquote(value) {
-      const text = String(value || "").trim();
-      if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
-        return text.slice(1, -1).replace(/\\(.)/g, "$1");
-      }
-      return text;
-    }
-
-    function formatValueIfNeeded(value) {
-      const text = String(value === undefined || value === null ? "" : value);
-      if (text === "") return '""';
-      if (/[,="\s\\]/.test(text)) {
-        return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-      }
-      return text;
-    }
-
-    /**
-     * Strip optional leading `NodeName = ` outside quotes.
-     */
-    function stripOptionalNodeName(rawLine) {
-      const text = String(rawLine || "").trim();
-      let inQuotes = false;
-      let escaped = false;
-      for (let i = 0; i < text.length; i += 1) {
-        const ch = text[i];
-        if (escaped) {
-          escaped = false;
-          continue;
-        }
-        if (ch === "\\") {
-          escaped = true;
-          continue;
-        }
-        if (ch === '"') {
-          inQuotes = !inQuotes;
-          continue;
-        }
-        if (!inQuotes && ch === ",") {
-          // Check if everything before the first comma has an unquoted "=" (meaning `Name = Protocol, ...`)
-          const head = text.slice(0, i);
-          const eqPos = head.indexOf("=");
-          if (eqPos > 0) {
-            return text.slice(eqPos + 1).trim();
-          }
-          return text;
-        }
-      }
-      return text;
-    }
-
-    function parseKvToken(token) {
-      let inQuotes = false;
-      let escaped = false;
-      for (let i = 0; i < token.length; i += 1) {
-        const ch = token[i];
-        if (escaped) {
-          escaped = false;
-          continue;
-        }
-        if (ch === "\\") {
-          escaped = true;
-          continue;
-        }
-        if (ch === '"') {
-          inQuotes = !inQuotes;
-          continue;
-        }
-        if (!inQuotes && ch === "=") {
-          return {
-            rawKey: token.slice(0, i).trim(),
-            key: token.slice(0, i).trim().toLowerCase(),
-            rawValue: token.slice(i + 1).trim(),
-            value: unquote(token.slice(i + 1).trim()),
-          };
-        }
-      }
-      return null;
-    }
-
-    function parseNodeTemplate(rawTemplate) {
-      const raw = String(rawTemplate || "").trim();
-      if (!raw) return { ok: false, error: "节点模板为空" };
-      if (/[\r\n]/.test(raw)) {
-        return { ok: false, error: "节点模板只能包含单行 Loon 节点配置" };
-      }
-
-      const body = stripOptionalNodeName(raw);
-      const split = splitRespectingQuotes(body);
-      if (!split.ok) return { ok: false, error: split.error };
-      const tokens = split.tokens;
-      if (tokens.length < 4) {
-        return { ok: false, error: "节点配置字段不足，需至少包含协议、服务器、端口与认证信息" };
-      }
-
-      const protocolRaw = unquote(tokens[0]).trim();
-      const protocol = protocolRaw.toLowerCase();
-      if (!SUPPORTED_PROTOCOLS.has(protocol)) {
-        return {
-          ok: false,
-          error: `暂不支持将 ${protocolRaw || "未知协议"} 用于动态 CDN 节点模板（支持 VLESS / VMess / Trojan）`,
-        };
-      }
-
-      const server = unquote(tokens[1]).trim();
-      const port = Number.parseInt(unquote(tokens[2]), 10);
-      if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
-        return { ok: false, error: "节点模板的服务器或端口无效" };
-      }
-
-      // Determine positional prefix length: VMess may have optional cipher at index 3
-      let positionalCount = 4;
-      if (protocol === "vmess") {
-        const fourth = unquote(tokens[3]).trim().toLowerCase();
-        if (VMESS_CIPHERS.has(fourth) && tokens.length >= 5 && !tokens[4].includes("=")) {
-          positionalCount = 5;
-        }
-      }
-
-      const positional = tokens.slice(0, positionalCount);
-      const authToken = unquote(positional[positionalCount - 1]);
-      if (!authToken) {
-        return { ok: false, error: "节点模板缺少 UUID 或密码" };
-      }
-
-      const kvList = [];
-      const kvMap = new Map();
-      const duplicateKeys = [];
-
-      for (let i = positionalCount; i < tokens.length; i += 1) {
-        const token = tokens[i];
-        if (!token) continue;
-        const parsedKv = parseKvToken(token);
-        if (!parsedKv || !parsedKv.key) {
-          return { ok: false, error: `节点参数格式无法解析: ${token}` };
-        }
-        if (kvMap.has(parsedKv.key)) {
-          duplicateKeys.push(parsedKv.key);
-          // Replace prior entry so duplicate keys do not leave ambiguous remnants
-          const existingIdx = kvList.findIndex((item) => item.key === parsedKv.key);
-          if (existingIdx >= 0) kvList.splice(existingIdx, 1);
-        }
-        kvMap.set(parsedKv.key, parsedKv);
-        kvList.push(parsedKv);
-      }
-
-      const transport = (
-        kvMap.get("transport")?.value ||
-        (utils.parseBool(kvMap.get("ws")?.value, false) ? "ws" : "tcp")
-      ).toLowerCase();
-
-      const tlsEnabled =
-        protocol === "trojan" ||
-        utils.parseBool(kvMap.get("over-tls")?.value, false) ||
-        utils.parseBool(kvMap.get("tls")?.value, false);
-
-      const skipCertVerify = utils.parseBool(kvMap.get("skip-cert-verify")?.value, false);
-      const downloadServer = kvMap.get("xhttp-download-server")?.value || "";
-      const hasSeparateDownlink = transport === "xhttp" && Boolean(downloadServer);
-      const hasXmux = kvList.some((item) => item.key.startsWith("xhttp-xmux-"));
-
-      return {
-        ok: true,
-        protocol,
-        protocolRaw,
-        server,
-        port,
-        positional,
-        kvList,
-        kvMap,
-        duplicateKeys,
-        transport,
-        tlsEnabled,
-        skipCertVerify,
-        downloadServer,
-        hasSeparateDownlink,
-        hasXmux,
-      };
-    }
-
-    function resolveOptimizationTarget(parsed, targetDomain, requestedRole = "auto") {
-      if (!parsed.hasSeparateDownlink) {
-        return "bidirectional";
-      }
-      if (requestedRole === "uplink" || requestedRole === "downlink" || requestedRole === "both") {
-        return requestedRole;
-      }
-      const normDomain = String(targetDomain || "").toLowerCase();
-      const upMatch = String(parsed.server || "").toLowerCase() === normDomain;
-      const downMatch = String(parsed.downloadServer || "").toLowerCase() === normDomain;
-
-      if (downMatch && !upMatch) return "downlink";
-      if (upMatch && downMatch) return "both";
-      return "uplink";
-    }
-
-    function upsertKv(kvList, key, value, quoteExplicit = false) {
-      const lower = key.toLowerCase();
-      const formatted = quoteExplicit
-        ? `"${String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
-        : formatValueIfNeeded(value);
-      const entry = {
-        rawKey: key,
-        key: lower,
-        rawValue: formatted,
-        value: String(value),
-      };
-      const idx = kvList.findIndex((item) => item.key === lower);
-      if (idx >= 0) kvList[idx] = entry;
-      else kvList.push(entry);
-    }
-
-    function hasWsHostHeader(kvMap) {
-      const raw = kvMap.get("ws-headers")?.value || "";
-      return /(?:^|\|)host\s*:/i.test(raw);
-    }
-
-    /**
-     * Build a temporary Loon node descriptor with candidate IP substituted strictly
-     * for the selected endpoint role, preserving original SNI & Host defaults.
-     */
-    function buildCandidateDescriptor(parsed, candidateIp, optimizationTarget) {
-      if (!parsed || !parsed.ok) throw new Error("无效节点模板");
-      if (!utils.isValidIPv4(candidateIp)) throw new Error("无效候选 IPv4");
-
-      const positional = parsed.positional.slice();
-      const kvList = parsed.kvList.map((item) => ({ ...item }));
-      const kvMap = new Map(kvList.map((item) => [item.key, item]));
-
-      const replaceUplink = optimizationTarget === "bidirectional" || optimizationTarget === "uplink" || optimizationTarget === "both";
-      const replaceDownlink = optimizationTarget === "downlink" || optimizationTarget === "both";
-
-      if (replaceUplink) {
-        positional[1] = candidateIp;
-        const origServer = parsed.server;
-        const origIsDomain = Boolean(utils.normalizeDomain(origServer));
-
-        if (origIsDomain && parsed.tlsEnabled && !kvMap.get("sni")?.value) {
-          upsertKv(kvList, "sni", origServer);
-        }
-        if (
-          origIsDomain &&
-          ["ws", "http", "xhttp"].includes(parsed.transport) &&
-          !kvMap.get("host")?.value &&
-          !hasWsHostHeader(kvMap)
-        ) {
-          upsertKv(kvList, "host", origServer);
-        }
-      }
-
-      if (replaceDownlink && parsed.hasSeparateDownlink) {
-        const origDown = parsed.downloadServer;
-        const origDownIsDomain = Boolean(utils.normalizeDomain(origDown));
-        upsertKv(kvList, "xhttp-download-server", candidateIp);
-
-        const downTls = kvMap.has("xhttp-download-over-tls")
-          ? utils.parseBool(kvMap.get("xhttp-download-over-tls").value, false)
-          : parsed.tlsEnabled;
-
-        if (origDownIsDomain && downTls && !kvMap.get("xhttp-download-sni")?.value) {
-          upsertKv(kvList, "xhttp-download-sni", origDown);
-        }
-        if (origDownIsDomain && !kvMap.get("xhttp-download-host")?.value) {
-          upsertKv(kvList, "xhttp-download-host", origDown);
-        }
-      }
-
-      const serializedKv = kvList.map((item) => `${item.rawKey}=${item.rawValue}`);
-      return [...positional, ...serializedKv].join(", ");
-    }
-
-    function redactNodeSummary(parsed, optimizationTarget) {
-      if (!parsed || !parsed.ok) return null;
-      return {
-        protocol: parsed.protocolRaw,
-        transport: parsed.transport,
-        port: parsed.port,
-        tlsEnabled: parsed.tlsEnabled,
-        skipCertVerify: parsed.skipCertVerify,
-        hasSeparateDownlink: parsed.hasSeparateDownlink,
-        hasXmux: parsed.hasXmux,
-        optimizationTarget,
-      };
-    }
-
-    return {
-      SUPPORTED_PROTOCOLS,
-      splitRespectingQuotes,
-      parseNodeTemplate,
-      resolveOptimizationTarget,
-      buildCandidateDescriptor,
-      redactNodeSummary,
     };
   })();
 
@@ -1312,7 +1056,7 @@
   const _mod_history = (function () {
     /**
      * Privacy-preserving, schema-versioned persistent history & CIDR cache manager.
-     * Never persists proxy credentials (UUID, passwords, raw node templates) or raw SSIDs.
+     * Zero proxy credentials or raw SSIDs are ever persisted.
      */
 
     const runtime = _mod_runtime;
@@ -1320,7 +1064,7 @@
 
     const STATE_KEY = "CF_OPT_STATE_V1";
     const CIDR_CACHE_KEY = "CF_OPT_CIDR_V1";
-    const SCHEMA_VERSION = 1;
+    const SCHEMA_VERSION = 2;
     const MAX_SCOPES = 10;
     const MAX_IPS_PER_SCOPE = 16;
     const STALE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -1335,11 +1079,12 @@
       };
     }
 
-    function makeScopeKey(networkScope, domain, modeType = "L1") {
+    function makeScopeKey(networkScope, mappingDomain, probeDomain = "cloudflare.com", tier = "L1") {
       const net = String(networkScope || "default").trim() || "default";
-      const dom = String(domain || "").trim().toLowerCase();
-      const tier = String(modeType || "L1").trim();
-      return `${net}|${dom}|${tier}`;
+      const mapDom = String(mappingDomain || "").trim().toLowerCase();
+      const prbDom = String(probeDomain || "cloudflare.com").trim().toLowerCase();
+      const modeTier = String(tier || "L1").trim();
+      return `${net}|${mapDom}|${prbDom}|${modeTier}`;
     }
 
     function sanitizeCandidateRecord(rec) {
@@ -1349,10 +1094,11 @@
         lastTestedAt: Number(rec.lastTestedAt) || 0,
         successRate: utils.boundedFloat(rec.successRate, 0, 0, 1),
         medianMs: utils.boundedInt(rec.medianMs, 9999, 1, 60000),
-        throughputMbps: rec.throughputMbps === null || rec.throughputMbps === undefined
-          ? null
-          : Number(Number(rec.throughputMbps).toFixed(2)),
-        credibility: String(rec.credibility || "L1"),
+        throughputMbps:
+          rec.throughputMbps === null || rec.throughputMbps === undefined
+            ? null
+            : Number(Number(rec.throughputMbps).toFixed(2)),
+        credibility: String(rec.credibility || "L1-HTTP80"),
         score: Number(rec.score) || 0,
         failStreak: utils.boundedInt(rec.failStreak, 0, 0, 20),
         colo: typeof rec.colo === "string" ? rec.colo.slice(0, 12) : "",
@@ -1366,11 +1112,11 @@
       if (!domain || !ips.length) return null;
       return {
         domain,
+        probeDomain: utils.normalizeDomain(res.probeDomain || "") || "cloudflare.com",
         ips: Array.from(new Set(ips)).slice(0, 5),
         hostFormat: res.hostFormat === "section" ? "section" : "line",
         useInProxy: Boolean(res.useInProxy),
-        credibility: String(res.credibility || "L1"),
-        optimizationTarget: String(res.optimizationTarget || "http-edge"),
+        credibility: String(res.credibility || "L1-HTTP80"),
         testedAt: Number(res.testedAt) || 0,
         elapsedSec: Number(res.elapsedSec) || 0,
         candidateCount: Number(res.candidateCount) || 0,
@@ -1394,7 +1140,7 @@
       }
       if (rec.failStreak > 0) out.fs = rec.failStreak;
       if (rec.colo) out.c = rec.colo;
-      if (rec.credibility && rec.credibility !== "L1") out.cr = rec.credibility;
+      if (rec.credibility && rec.credibility !== "L1-HTTP80") out.cr = rec.credibility;
       return out;
     }
 
@@ -1510,26 +1256,32 @@
     }
 
     /**
-     * Retrieve ranked historical IPs for candidate seeding (never directly emitted without live re-test).
+     * Retrieve ranked historical IPs for candidate seeding (must still pass live re-test).
      */
     function getHistoricalSeeds(state, scopeKey, now = Date.now()) {
       const scope = state && state.scopes ? state.scopes[scopeKey] : null;
       if (!scope || !scope.candidates) return [];
-      const items = Object.values(scope.candidates)
-        .filter((rec) => rec.failStreak < 3)
+      return Object.values(scope.candidates)
+        .filter((rec) => rec.failStreak < MAX_FAIL_STREAK)
         .map((rec) => {
           const ageMs = Math.max(0, now - (rec.lastTestedAt || 0));
           const stale = ageMs > STALE_TTL_MS;
-          // Decay historical priority over time (24h half-step)
           const decay = Math.max(0.2, 1 - ageMs / (STALE_TTL_MS * 3));
           const priority = (rec.score || 0) * decay * (stale ? 0.65 : 1);
           return { ...rec, stale, priority };
         })
         .sort((a, b) => b.priority - a.priority);
-      return items;
     }
 
-    function recordRunOutcome(env, scopeKey, meta, evaluatedRows, lastSuccessResult, now = Date.now()) {
+    function credibilityRank(label) {
+      const s = String(label || "");
+      if (s.startsWith("L2-HTTPS443")) return 30;
+      if (s.startsWith("L1-HTTP80+测速")) return 15;
+      if (s.startsWith("L1")) return 10;
+      return 0;
+    }
+
+    function recordRunOutcome(env, scopeKey, meta, evaluatedRows, lastSuccessResult, now = Date.now(), options = {}) {
       const state = loadState(env);
       const existing = state.scopes[scopeKey] || {
         domain: meta.domain,
@@ -1539,37 +1291,46 @@
         candidates: {},
       };
 
-      for (const row of evaluatedRows || []) {
-        if (!row || !utils.isValidIPv4(row.ip)) continue;
-        const prev = existing.candidates[row.ip];
-        const passed = Boolean(row.passed);
-        // Avoid bloating persistentStore with one-off failed random CIDR samples
-        if (!passed && !prev) continue;
-        const nextFailStreak = passed ? 0 : (prev ? prev.failStreak : 0) + 1;
-        if (nextFailStreak >= MAX_FAIL_STREAK) {
-          delete existing.candidates[row.ip];
-          continue;
+      if (!options.skipCandidatePenalty) {
+        for (const row of evaluatedRows || []) {
+          if (!row || !utils.isValidIPv4(row.ip)) continue;
+          const prev = existing.candidates[row.ip];
+          const passed = Boolean(row.passed);
+          if (!passed && !prev) continue;
+          const nextFailStreak = passed ? 0 : (prev ? prev.failStreak : 0) + 1;
+          if (nextFailStreak >= MAX_FAIL_STREAK) {
+            delete existing.candidates[row.ip];
+            continue;
+          }
+          existing.candidates[row.ip] = {
+            ip: row.ip,
+            lastTestedAt: now,
+            successRate: Number((row.successRate || 0).toFixed(2)),
+            medianMs: row.medianMs !== null && row.medianMs !== undefined ? Math.round(row.medianMs) : 9999,
+            throughputMbps:
+              row.throughputMbps !== null && row.throughputMbps !== undefined
+                ? Number(row.throughputMbps.toFixed(2))
+                : null,
+            credibility: meta.credibility,
+            score: Number((row.score || 0).toFixed(4)),
+            failStreak: nextFailStreak,
+            colo: row.colo || (prev ? prev.colo : ""),
+          };
         }
-        existing.candidates[row.ip] = {
-          ip: row.ip,
-          lastTestedAt: now,
-          successRate: Number((row.successRate || 0).toFixed(2)),
-          medianMs: row.medianMs !== null && row.medianMs !== undefined ? Math.round(row.medianMs) : 9999,
-          throughputMbps: row.throughputMbps !== null && row.throughputMbps !== undefined
-            ? Number(row.throughputMbps.toFixed(2))
-            : null,
-          credibility: meta.credibility,
-          score: Number((row.score || 0).toFixed(4)),
-          failStreak: nextFailStreak,
-          colo: row.colo || (prev ? prev.colo : ""),
-        };
       }
 
-      // Only overwrite lastResult when the current run actually produced valid passing IPs
       const sanitizedNewResult = sanitizeLastResult(lastSuccessResult);
       if (sanitizedNewResult) {
-        existing.lastResult = sanitizedNewResult;
-        state.lastSuccessScopeKey = scopeKey;
+        const prevCred = existing.lastResult ? credibilityRank(existing.lastResult.credibility) : 0;
+        const nextCred = credibilityRank(sanitizedNewResult.credibility);
+        if (!existing.lastResult || nextCred >= prevCred) {
+          existing.lastResult = sanitizedNewResult;
+        }
+        const globalPrev = state.lastSuccessScopeKey && state.scopes[state.lastSuccessScopeKey]?.lastResult;
+        const globalCred = globalPrev ? credibilityRank(globalPrev.credibility) : 0;
+        if (!globalPrev || nextCred >= globalCred) {
+          state.lastSuccessScopeKey = scopeKey;
+        }
       }
 
       existing.updatedAt = now;
@@ -1604,8 +1365,7 @@
     }
 
     function clearAllHistory(env) {
-      const ok1 = runtime.safeStoreWrite("", STATE_KEY, env);
-      return ok1;
+      return runtime.safeStoreWrite("", STATE_KEY, env);
     }
 
     function loadCachedCidrs(env, fallbackMeta) {
@@ -1654,6 +1414,7 @@
       SCHEMA_VERSION,
       STALE_TTL_MS,
       makeScopeKey,
+      credibilityRank,
       loadState,
       saveState,
       getHistoricalSeeds,
@@ -1669,17 +1430,16 @@
   const _mod_candidate_pool = (function () {
     /**
      * Stratified, memory-safe, diversity-aware Cloudflare IPv4 candidate pool builder.
-     * Never expands whole CIDRs into arrays; enforces strict official CF IPv4 allowlisting.
+     * Supports multiple baseline IPs and adaptive budget allocation across:
+     * 1) Active / DNS / Custom / History validated seeds
+     * 2) Bounded /24 neighborhood exploration around validated seeds
+     * 3) Stratified sampling across official Cloudflare IPv4 CIDRs
      */
 
     const utils = _mod_utils;
     const { SNAPSHOT_META } = _mod_cloudflare_ipv4;
     const history = _mod_history;
 
-    /**
-     * Sample a random IP within a random /24 inside `entry`, avoiding .0 and .255 host octets
-     * and preferring unseen /24 subnets. Pure O(1) 32-bit integer arithmetic.
-     */
     function sampleFromCidrEntry(entry, usedSubnets, usedIps, rng = Math.random) {
       const subnetCount = Math.max(1, Math.floor(entry.size / 256));
       const maxAttempts = Math.min(12, subnetCount * 2 + 2);
@@ -1687,13 +1447,12 @@
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         const subnetIdx = Math.floor(rng() * subnetCount);
         const subnetBase = (entry.base + subnetIdx * 256) >>> 0;
-        const hostOctet = 1 + Math.floor(rng() * 254); // 1..254 avoids .0 and .255
+        const hostOctet = 1 + Math.floor(rng() * 254);
         const ipInt = (subnetBase + hostOctet) >>> 0;
         const ip = utils.intToIpv4(ipInt);
         const s24 = utils.subnet24Of(ip);
 
         if (usedIps.has(ip) || utils.isReservedOrPrivateIPv4(ip)) continue;
-        // On early attempts insist on a fresh /24 subnet for broad dispersion
         if (attempt < maxAttempts - 2 && usedSubnets.has(s24)) continue;
         return ip;
       }
@@ -1717,6 +1476,7 @@
       const {
         targetCount,
         currentIp = "",
+        currentIps = [],
         customIps = [],
         dnsIps = [],
         historySeeds = [],
@@ -1747,41 +1507,66 @@
         return true;
       }
 
-      // 1. User's active IP (baseline comparison)
-      if (currentIp) {
-        tryAdd(currentIp, "current");
+      // Reserve at least 20% of budget for fresh CIDR exploration when limit >= 10
+      const minExploreQuota = limit >= 10 ? Math.max(4, Math.floor(limit * 0.2)) : 1;
+      const maxSeedStageLimit = Math.max(1, limit - minExploreQuota);
+
+      // 1. User's active IP(s) (baseline comparison)
+      const mergedCurrent = Array.from(
+        new Set([...(Array.isArray(currentIps) ? currentIps : []), ...(currentIp ? [currentIp] : [])])
+      );
+      for (const ip of mergedCurrent) {
+        tryAdd(ip, "current");
       }
 
-      // 2. Historical winners for this network + domain scope
-      const maxHistorySeeds = Math.min(6, Math.max(2, Math.floor(limit / 5)));
+      // 2. DNS-resolved Cloudflare IPs (fresh live resolution)
+      for (const ip of dnsIps) {
+        if (candidates.length >= maxSeedStageLimit) break;
+        tryAdd(ip, "dns");
+      }
+
+      // 3. User-provided custom Cloudflare candidates
+      for (const ip of customIps) {
+        if (candidates.length >= maxSeedStageLimit) break;
+        tryAdd(ip, "custom");
+      }
+
+      // 4. Historical winners (up to ~40% of total limit, staying below explore reserve)
+      const maxHistorySeeds = Math.min(Math.max(2, Math.floor(limit * 0.4)), maxSeedStageLimit);
       let addedHistory = 0;
       for (const seed of historySeeds) {
-        if (addedHistory >= maxHistorySeeds) break;
+        if (addedHistory >= maxHistorySeeds || candidates.length >= maxSeedStageLimit) break;
         if (tryAdd(seed.ip, "history", { staleHistory: Boolean(seed.stale) })) {
           addedHistory += 1;
         }
       }
 
-      // 3. User-provided custom Cloudflare candidates
-      for (const ip of customIps) {
-        tryAdd(ip, "custom");
+      // 5. Bounded /24 neighborhood exploration around validated seeds (current / dns / history)
+      const seedAnchors = Array.from(
+        new Set([
+          ...mergedCurrent,
+          ...dnsIps,
+          ...historySeeds.slice(0, 4).map((s) => s.ip),
+        ])
+      ).filter((ip) => utils.isValidCloudflareIPv4(ip, cfEntries));
+
+      const maxNeighbors = Math.min(
+        seedAnchors.length * 2,
+        Math.floor(limit * 0.4),
+        Math.max(0, maxSeedStageLimit - candidates.length)
+      );
+      let addedNeighbors = 0;
+      for (const anchor of seedAnchors) {
+        for (let k = 0; k < 2; k += 1) {
+          if (addedNeighbors >= maxNeighbors || candidates.length >= maxSeedStageLimit) break;
+          const neighbor = sampleNeighborInSubnet(anchor, cfEntries, usedIps, rng);
+          if (neighbor && tryAdd(neighbor, "neighbor")) {
+            addedNeighbors += 1;
+          }
+        }
       }
 
-      // 4. Optional DNS-resolved Cloudflare IPs
-      for (const ip of dnsIps) {
-        tryAdd(ip, "dns");
-      }
-
-      // 5. Limited /24 neighborhood exploration around top 2 historical winners
-      const neighborSeeds = historySeeds.slice(0, 2);
-      for (const seed of neighborSeeds) {
-        if (candidates.length >= limit) break;
-        const neighbor = sampleNeighborInSubnet(seed.ip, cfEntries, usedIps, rng);
-        if (neighbor) tryAdd(neighbor, "neighbor");
-      }
-
-      // 6. Stratified CIDR sampling across official Cloudflare IPv4 blocks:
-      // First pass draws evenly across shuffled CIDRs so /22 blocks are not drowned out by /13 blocks.
+      // 6. Stratified CIDR exploration across all official Cloudflare IPv4 blocks
       const shuffledEntries = utils.shuffle(cfEntries, rng);
       for (const entry of shuffledEntries) {
         if (candidates.length >= limit) break;
@@ -1789,8 +1574,6 @@
         if (sampled) tryAdd(sampled, "cidr");
       }
 
-      // Second pass fills remaining budget with sqrt(size) weighted CIDR selection so larger
-      // ranges contribute slightly more /24 diversity without monopolizing the candidate pool.
       if (candidates.length < limit && cfEntries.length > 0) {
         const weights = cfEntries.map((e) => Math.sqrt(Math.max(256, e.size) / 256));
         const totalWeight = weights.reduce((a, b) => a + b, 0);
@@ -1834,20 +1617,20 @@
   // --- src/probe.js ---
   const _mod_probe = (function () {
     /**
-     * Multi-stage bounded network prober for Loon CF Optimizer.
-     * Supports:
-     * - L1: Plain HTTP edge probe via node:"DIRECT" (http://<ip>/cdn-cgi/trace)
-     * - L4: End-to-end real proxy probe via dynamic Loon node descriptor (VLESS/VMess/Trojan)
-     * Enforces auto-redirect:false, strict response validation, time/traffic/request budgets,
-     * rate-limit back-off, cold vs warm tracking, and serial throughput testing.
+     * Multi-stage DIRECT-only network prober for Loon CF Optimizer.
+     * Zero user proxy node credentials; supports:
+     * - Experimental native 443 TLS+SNI+cert-verified probing via inline Loon `https` node
+     * - Standard DIRECT HTTP port 80 edge probing (fallback or explicit http-direct)
+     * - Preflight early-abort on 1003 / WAF / TLS mismatch
+     * - Shuffled multi-round stability checks with exact 2/3 early pruning
+     * - Optional serial HTTP download verification (>= 95% payload completeness)
      */
 
     const utils = _mod_utils;
     const runtime = _mod_runtime;
-    const nodeParser = _mod_node_parser;
 
-    const DEFAULT_L4_CONNECTIVITY_URL = "https://cp.cloudflare.com/generate_204";
-    const DEFAULT_L4_SPEED_URL = "https://speed.cloudflare.com/__down";
+    const DEFAULT_PROBE_DOMAIN = "cloudflare.com";
+    const DEFAULT_SPEED_HOST = "speed.cloudflare.com";
     const DEFAULT_SAFARI_UA =
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
 
@@ -1858,8 +1641,9 @@
         timeBudgetMs: preset.timeBudgetMs,
         maxRequests: preset.maxRequests,
         trafficBudgetBytes: preset.trafficBudgetBytes,
-        requestsUsed: 0,
-        bytesDownloaded: 0,
+        requestsReserved: 0,
+        requestsCompleted: 0,
+        appPayloadBytes: 0,
         rateLimitHits: 0,
         abortedReason: "",
 
@@ -1871,17 +1655,17 @@
           return Math.max(0, preset.timeBudgetMs - this.elapsedMs());
         },
 
-        canSendRequest(reserveMs = 3000, estimatedBytes = 0) {
+        canReserve(reserveMs = 3000, estimatedBytes = 0) {
           if (this.abortedReason) return false;
           if (this.rateLimitHits >= 2) {
             this.abortedReason = "触发服务端限流 (HTTP 429)，已停止本轮后续探测";
             return false;
           }
-          if (this.requestsUsed >= preset.maxRequests) {
+          if (this.requestsReserved >= preset.maxRequests) {
             this.abortedReason = "达到单次运行最大请求预算";
             return false;
           }
-          if (estimatedBytes > 0 && this.bytesDownloaded + estimatedBytes > preset.trafficBudgetBytes) {
+          if (estimatedBytes > 0 && this.appPayloadBytes + estimatedBytes > preset.trafficBudgetBytes) {
             return false;
           }
           if (this.remainingTimeMs() < reserveMs) {
@@ -1891,10 +1675,16 @@
           return true;
         },
 
-        recordResponse(res) {
-          this.requestsUsed += 1;
+        tryReserve(reserveMs = 3000, estimatedBytes = 0) {
+          if (!this.canReserve(reserveMs, estimatedBytes)) return false;
+          this.requestsReserved += 1;
+          return true;
+        },
+
+        recordCompletion(res) {
+          this.requestsCompleted += 1;
           if (res && res.bytes) {
-            this.bytesDownloaded += res.bytes;
+            this.appPayloadBytes += res.bytes;
           }
           if (res && res.status === 429) {
             this.rateLimitHits += 1;
@@ -1910,6 +1700,11 @@
         if (k.toLowerCase() === target) return String(v || "");
       }
       return "";
+    }
+
+    function parseColoFromCfRay(cfRay) {
+      const m = String(cfRay || "").trim().match(/-([A-Z]{3})$/);
+      return m ? m[1] : "";
     }
 
     function parseCloudflareTrace(bodyText) {
@@ -1932,152 +1727,34 @@
       };
     }
 
-    function isExpectedCloudflareRedirect(headers, targetDomain) {
+    function isExpectedCloudflareRedirect(headers, probeDomain) {
       const location = getHeaderCaseInsensitive(headers, "location").toLowerCase();
       const cfRay = getHeaderCaseInsensitive(headers, "cf-ray");
       const server = getHeaderCaseInsensitive(headers, "server").toLowerCase();
       const hasCfSignature = Boolean(cfRay) || server.includes("cloudflare");
-      if (!hasCfSignature || !location) return false;
-      return (
-        location.startsWith(`https://${targetDomain.toLowerCase()}/`) ||
-        location === `https://${targetDomain.toLowerCase()}`
-      );
+      if (!hasCfSignature || !location || !probeDomain) return false;
+      const dom = probeDomain.toLowerCase();
+      return location.startsWith(`https://${dom}/`) || location === `https://${dom}`;
     }
 
     function cleanBodySnippet(bodyText, maxLen = 60) {
-      const plain = String(bodyText || "")
+      return String(bodyText || "")
         .replace(/<[^>]+>/g, " ")
         .replace(/\s+/g, " ")
-        .trim();
-      return plain.slice(0, maxLen);
+        .trim()
+        .slice(0, maxLen);
     }
 
     /**
-     * Validate L1 plain HTTP edge probe response without following redirects.
+     * Inline credential-free HTTPS proxy descriptor using Loon's documented `https` node syntax.
+     * Always keeps skip-cert-verify=false to enforce strict TLS + SNI verification.
      */
-    function evaluateL1Response(res, targetDomain) {
-      if (!res.ok) {
-        return { ok: false, reason: res.errorType || "network", colo: "", cfVerified: false, hint: res.errorMessage || "" };
-      }
-      const cfRay = getHeaderCaseInsensitive(res.headers, "cf-ray");
-      const server = getHeaderCaseInsensitive(res.headers, "server").toLowerCase();
-      const hasCfHeader = Boolean(cfRay) || server.includes("cloudflare");
-
-      if (res.status === 429) {
-        return { ok: false, reason: "rate-limited", colo: "", cfVerified: hasCfHeader, hint: cfRay ? `ray=${cfRay}` : "" };
-      }
-      if (res.status === 403) {
-        const bodyText = String(res.body || "");
-        const is1003 = /error code:\s*1003|direct ip access not allowed/i.test(bodyText);
-        const isWaf = /cf-chl-|just a moment|attention required|bot fight|access denied|have been blocked/i.test(bodyText);
-        const reason = is1003 ? "http-403-1003" : isWaf ? "http-403-waf" : "http-403";
-        const snippet = cleanBodySnippet(bodyText, 50);
-        const hintParts = [];
-        if (cfRay) hintParts.push(`ray=${cfRay}`);
-        if (server) hintParts.push(`srv=${server}`);
-        if (snippet) hintParts.push(snippet);
-        return { ok: false, reason, colo: "", cfVerified: hasCfHeader, hint: hintParts.join(" ") };
-      }
-      if (res.status >= 500) {
-        return { ok: false, reason: `http-${res.status}`, colo: "", cfVerified: hasCfHeader, hint: cfRay ? `ray=${cfRay}` : "" };
-      }
-      if (res.status === 200) {
-        const trace = parseCloudflareTrace(res.body);
-        if (!trace && !hasCfHeader) {
-          return { ok: false, reason: "invalid-edge-body", colo: "", cfVerified: false, hint: cleanBodySnippet(res.body, 50) };
-        }
-        return {
-          ok: true,
-          reason: "http-200-trace",
-          colo: trace ? trace.colo : "",
-          cfVerified: true,
-          hint: trace && trace.colo ? `colo=${trace.colo}` : "",
-        };
-      }
-      if ([301, 302, 308].includes(res.status)) {
-        if (isExpectedCloudflareRedirect(res.headers, targetDomain)) {
-          return {
-            ok: true,
-            reason: "http-30x-cf-edge",
-            colo: "",
-            cfVerified: true,
-            hint: `status=${res.status}`,
-          };
-        }
-        const loc = getHeaderCaseInsensitive(res.headers, "location").slice(0, 60);
-        return { ok: false, reason: "unexpected-redirect", colo: "", cfVerified: false, hint: loc ? `loc=${loc}` : "" };
-      }
-      return { ok: false, reason: `http-${res.status || "0"}`, colo: "", cfVerified: hasCfHeader, hint: "" };
+    function buildInlineHttpsNode(ip, sni) {
+      return `https, ${ip}, 443, sni=${sni}, skip-cert-verify=false`;
     }
 
-    /**
-     * Validate L4 proxy end-to-end probe response.
-     */
-    function evaluateL4Response(res) {
-      if (!res.ok) {
-        return { ok: false, reason: res.errorType || "network", cfVerified: false };
-      }
-      if (res.status === 429) return { ok: false, reason: "rate-limited", cfVerified: true };
-      if (res.status === 403) return { ok: false, reason: "http-403", cfVerified: false };
-      if (res.status >= 300 && res.status < 400) return { ok: false, reason: "unexpected-redirect", cfVerified: false };
-      if (res.status >= 500) return { ok: false, reason: `http-${res.status}`, cfVerified: false };
-      if (res.status === 204 || (res.status >= 200 && res.status < 300)) {
-        return { ok: true, reason: `http-${res.status}`, cfVerified: true };
-      }
-      return { ok: false, reason: `http-${res.status || "0"}`, cfVerified: false };
-    }
-
-    function buildProbePlan(config, parsedNode) {
-      if (parsedNode && parsedNode.ok) {
-        const optimizationTarget = nodeParser.resolveOptimizationTarget(
-          parsedNode,
-          config.domain,
-          config.endpointRole
-        );
-        const connectivityUrl = config.probeUrl || DEFAULT_L4_CONNECTIVITY_URL;
-        const isTinyConnectivityProbe =
-          !config.probeUrl ||
-          /generate_204|cdn-cgi\/trace/i.test(config.probeUrl);
-
-        let speedUrl = "";
-        let speedSource = "";
-        if (config.speed && optimizationTarget !== "uplink") {
-          if (config.probeUrl && !isTinyConnectivityProbe) {
-            speedUrl = config.probeUrl;
-            speedSource = "custom";
-          } else {
-            speedUrl = `${DEFAULT_L4_SPEED_URL}?bytes=${config.preset.downloadBytes}`;
-            speedSource = "cloudflare-official";
-          }
-        }
-
-        return {
-          modeType: "L4",
-          credibility: "L4",
-          optimizationTarget,
-          connectivityUrl,
-          speedUrl,
-          speedSource,
-          nodeSummary: nodeParser.redactNodeSummary(parsedNode, optimizationTarget),
-        };
-      }
-
-      // Ordinary Mode: Loon's public $httpClient has no IP-pinning / SNI override option,
-      // so direct candidate pinning is constrained to plaintext HTTP port 80 with Host header.
-      const customHttpProbe =
-        config.probeUrl && config.probeUrl.toLowerCase().startsWith("http://")
-          ? config.probeUrl
-          : "";
-
-      return {
-        modeType: "L1",
-        credibility: "L1",
-        optimizationTarget: "http-edge",
-        connectivityUrl: "",
-        speedUrl: customHttpProbe,
-        speedSource: customHttpProbe ? "custom-http" : "",
-        nodeSummary: null,
-      };
+    function buildInlineHttpNode(ip) {
+      return `http, ${ip}, 80`;
     }
 
     function parseUrlPath(urlText) {
@@ -2090,53 +1767,273 @@
       };
     }
 
-    function getCachedDescriptor(descriptorCache, parsedNode, ip, optimizationTarget) {
-      if (descriptorCache && descriptorCache.has(ip)) {
-        return descriptorCache.get(ip);
-      }
-      const desc = nodeParser.buildCandidateDescriptor(parsedNode, ip, optimizationTarget);
-      if (descriptorCache) descriptorCache.set(ip, desc);
-      return desc;
-    }
+    /**
+     * Evaluate Cloudflare edge HTTP / HTTPS-node response with strict no-relaxation criteria.
+     */
+    function evaluateEdgeResponse(res, probeDomain, methodMode = "http-direct") {
+      const isHttpsNode = methodMode === "https-node";
+      const base = {
+        ok: false,
+        httpReachable: false,
+        cloudflareEdgeObserved: false,
+        hostRoutingVerified: false,
+        httpsVerified: false,
+        reason: "",
+        colo: "",
+        cfRay: "",
+        hint: "",
+      };
 
-    async function runSingleConnectivityProbe(candidate, config, plan, parsedNode, timeoutMs, env, descriptorCache) {
-      if (plan.modeType === "L4") {
-        const descriptor = getCachedDescriptor(descriptorCache, parsedNode, candidate.ip, plan.optimizationTarget);
-        const res = await runtime.httpRequest(
-          "get",
-          {
-            url: plan.connectivityUrl,
-            node: descriptor,
-            timeout: timeoutMs,
-            "auto-redirect": false,
-            headers: {
-              "User-Agent": "Loon-CF-Optimizer/1",
-              "Cache-Control": "no-cache",
-            },
-          },
-          env,
-          { retainBody: false }
-        );
-        const evalRes = evaluateL4Response(res);
+      if (!res.ok) {
         return {
-          res,
-          ok: evalRes.ok,
-          reason: evalRes.reason,
-          colo: "",
+          ...base,
+          reason: res.errorType || "network",
           hint: res.errorMessage || "",
         };
       }
 
-      // L1 direct HTTP edge check
+      const cfRay = getHeaderCaseInsensitive(res.headers, "cf-ray");
+      const server = getHeaderCaseInsensitive(res.headers, "server").toLowerCase();
+      const hasCfHeader = Boolean(cfRay) || server.includes("cloudflare");
+      const rayColo = parseColoFromCfRay(cfRay);
+
+      if (res.status === 429) {
+        return {
+          ...base,
+          httpReachable: true,
+          cloudflareEdgeObserved: hasCfHeader,
+          reason: "rate-limited",
+          cfRay,
+          colo: rayColo,
+          hint: cfRay ? `ray=${cfRay}` : "",
+        };
+      }
+
+      if (res.status === 403) {
+        const bodyText = String(res.body || "");
+        const is1003 = /error code:\s*1003|direct ip access not allowed/i.test(bodyText);
+        const isWaf = /cf-chl-|just a moment|attention required|bot fight|access denied|have been blocked/i.test(bodyText);
+        const reason = is1003 ? "cf-direct-ip-denied" : isWaf ? "cf-waf-403" : hasCfHeader ? "http-403-cf" : "http-403-non-cf";
+        const snippet = cleanBodySnippet(bodyText, 50);
+        const hintParts = [];
+        if (cfRay) hintParts.push(`ray=${cfRay}`);
+        if (server) hintParts.push(`srv=${server}`);
+        if (snippet) hintParts.push(snippet);
+        return {
+          ...base,
+          httpReachable: true,
+          cloudflareEdgeObserved: hasCfHeader || is1003,
+          reason,
+          cfRay,
+          colo: rayColo,
+          hint: hintParts.join(" "),
+        };
+      }
+
+      if (res.status === 400 && isHttpsNode && hasCfHeader) {
+        return {
+          ...base,
+          httpReachable: true,
+          cloudflareEdgeObserved: true,
+          reason: "https-proxy-form-400",
+          cfRay,
+          colo: rayColo,
+          hint: cfRay ? `ray=${cfRay}` : "cf-rejected-absolute-uri",
+        };
+      }
+
+      if (res.status >= 500) {
+        return {
+          ...base,
+          httpReachable: true,
+          cloudflareEdgeObserved: hasCfHeader,
+          reason: `http-${res.status}`,
+          cfRay,
+          colo: rayColo,
+          hint: cfRay ? `ray=${cfRay}` : "",
+        };
+      }
+
+      if (res.status === 200 || res.status === 204) {
+        const trace = res.status === 200 ? parseCloudflareTrace(res.body) : null;
+        if (res.status === 200 && !trace && !hasCfHeader) {
+          return {
+            ...base,
+            httpReachable: true,
+            reason: "invalid-edge-body",
+            hint: cleanBodySnippet(res.body, 50),
+          };
+        }
+        return {
+          ...base,
+          ok: true,
+          httpReachable: true,
+          cloudflareEdgeObserved: true,
+          hostRoutingVerified: true,
+          httpsVerified: isHttpsNode,
+          reason: isHttpsNode ? `https443-${res.status}` : `http-${res.status}-trace`,
+          cfRay,
+          colo: (trace && trace.colo) || rayColo,
+          hint: (trace && trace.colo) || rayColo ? `colo=${(trace && trace.colo) || rayColo}` : "",
+        };
+      }
+
+      if ([301, 302, 308].includes(res.status)) {
+        if (isExpectedCloudflareRedirect(res.headers, probeDomain)) {
+          return {
+            ...base,
+            ok: true,
+            httpReachable: true,
+            cloudflareEdgeObserved: true,
+            hostRoutingVerified: true,
+            httpsVerified: isHttpsNode,
+            reason: isHttpsNode ? "https443-30x-cf-edge" : "http-30x-cf-edge",
+            cfRay,
+            colo: rayColo,
+            hint: `status=${res.status}`,
+          };
+        }
+        const loc = getHeaderCaseInsensitive(res.headers, "location").slice(0, 60);
+        return {
+          ...base,
+          httpReachable: true,
+          cloudflareEdgeObserved: hasCfHeader,
+          reason: "unexpected-redirect",
+          cfRay,
+          colo: rayColo,
+          hint: loc ? `loc=${loc}` : "",
+        };
+      }
+
+      return {
+        ...base,
+        httpReachable: res.status > 0,
+        cloudflareEdgeObserved: hasCfHeader,
+        reason: `http-${res.status || "0"}`,
+        cfRay,
+        colo: rayColo,
+      };
+    }
+
+    function buildProbePlan(config) {
+      const probeDomain = config.probeDomain || DEFAULT_PROBE_DOMAIN;
+      const customHttpProbe =
+        config.probeUrl && config.probeUrl.toLowerCase().startsWith("http://") ? config.probeUrl : "";
+      const isTinyConnectivityProbe = !customHttpProbe || /generate_204|cdn-cgi\/trace/i.test(customHttpProbe);
+      const customConnParsed = customHttpProbe && isTinyConnectivityProbe ? parseUrlPath(customHttpProbe) : null;
+
+      return {
+        requestedProbeMode: config.probeMode || "auto",
+        probeDomain,
+        connectivityPath: customConnParsed ? customConnParsed.path : "/cdn-cgi/trace",
+        connectivityPort: customConnParsed && customConnParsed.port ? customConnParsed.port : null,
+        speedUrl: customHttpProbe && !isTinyConnectivityProbe ? customHttpProbe : "",
+        speedSource: customHttpProbe && !isTinyConnectivityProbe ? "custom-http" : "",
+      };
+    }
+
+    /**
+     * Check whether Loon supports credential-free inline `https` node (port 443 + SNI + cert verification).
+     * Requires positive pass AND wrong-SNI failure (proving real TLS cert verification).
+     */
+    async function probeHttpsNodeCapability(candidate, plan, env, budget) {
+      if (!budget.tryReserve(3500)) {
+        return { supported: false, reason: "budget-exhausted", detail: "" };
+      }
+
+      const targetUrl = `http://${plan.probeDomain}${plan.connectivityPath}`;
       const res = await runtime.httpRequest(
         "get",
         {
-          url: `http://${candidate.ip}/cdn-cgi/trace`,
+          url: targetUrl,
+          node: buildInlineHttpsNode(candidate.ip, plan.probeDomain),
+          timeout: 3000,
+          headers: {
+            "User-Agent": DEFAULT_SAFARI_UA,
+            "Cache-Control": "no-cache",
+          },
+        },
+        env,
+        { retainBody: true, maxRetainedChars: 4096 }
+      );
+      budget.recordCompletion(res);
+
+      const evalPos = evaluateEdgeResponse(res, plan.probeDomain, "https-node");
+      if (!evalPos.ok) {
+        return {
+          supported: false,
+          reason: evalPos.reason || "https-node-failed",
+          detail: `${candidate.ip}: ${evalPos.reason}${res.status ? `(${res.status})` : ""} ${evalPos.hint || ""}`.trim(),
+        };
+      }
+
+      // Negative SNI control: must FAIL strict TLS verification
+      if (!budget.tryReserve(3000)) {
+        return { supported: false, reason: "budget-exhausted", detail: "跳过错SNI负对照" };
+      }
+      const negRes = await runtime.httpRequest(
+        "get",
+        {
+          url: targetUrl,
+          node: buildInlineHttpsNode(candidate.ip, "invalid-cf-sni.invalid"),
+          timeout: 2500,
+          headers: {
+            "User-Agent": DEFAULT_SAFARI_UA,
+            "Cache-Control": "no-cache",
+          },
+        },
+        env,
+        { retainBody: false }
+      );
+      budget.recordCompletion(negRes);
+
+      if (negRes.ok) {
+        return {
+          supported: false,
+          reason: "https-node-sni-unverified",
+          detail: "负对照(错误SNI)意外通过，拒绝使用未校验TLS的模式",
+        };
+      }
+
+      return {
+        supported: true,
+        reason: "verified-https443",
+        detail: `${candidate.ip}: TLS443+SNI验证通过(${evalPos.reason})，错SNI被拦截(${negRes.errorType})`,
+        firstEval: evalPos,
+        firstRes: res,
+      };
+    }
+
+    async function runSingleConnectivityProbe(candidate, plan, activeMethod, timeoutMs, env) {
+      if (activeMethod === "https-node") {
+        const res = await runtime.httpRequest(
+          "get",
+          {
+            url: `http://${plan.probeDomain}${plan.connectivityPath}`,
+            node: buildInlineHttpsNode(candidate.ip, plan.probeDomain),
+            timeout: timeoutMs,
+            headers: {
+              "User-Agent": DEFAULT_SAFARI_UA,
+              Accept: "*/*",
+              "Cache-Control": "no-cache",
+            },
+          },
+          env,
+          { retainBody: true, maxRetainedChars: 4096 }
+        );
+        const evalRes = evaluateEdgeResponse(res, plan.probeDomain, "https-node");
+        return { res, ...evalRes };
+      }
+
+      const portSuffix = plan.connectivityPort ? `:${plan.connectivityPort}` : "";
+      const res = await runtime.httpRequest(
+        "get",
+        {
+          url: `http://${candidate.ip}${portSuffix}${plan.connectivityPath}`,
           node: "DIRECT",
           timeout: timeoutMs,
-          "auto-redirect": false,
           headers: {
-            Host: config.domain,
+            Host: `${plan.probeDomain}${portSuffix}`,
             "User-Agent": DEFAULT_SAFARI_UA,
             Accept: "*/*",
             "Cache-Control": "no-cache",
@@ -2145,62 +2042,46 @@
         env,
         { retainBody: true, maxRetainedChars: 4096 }
       );
-      const evalRes = evaluateL1Response(res, config.domain);
-      return {
-        res,
-        ok: evalRes.ok,
-        reason: evalRes.reason,
-        colo: evalRes.colo,
-        hint: evalRes.hint || "",
-      };
+      const evalRes = evaluateEdgeResponse(res, plan.probeDomain, "http-direct");
+      return { res, ...evalRes };
     }
 
-    async function runSingleThroughputProbe(candidate, config, plan, parsedNode, env, descriptorCache) {
-      const expectedBytes = plan.speedSource === "cloudflare-official" ? config.preset.downloadBytes : 0;
-      const minAcceptedBytes = expectedBytes > 0 ? Math.floor(expectedBytes * 0.5) : 16 * 1024;
-      const timeoutMs = config.preset.throughputTimeoutMs;
-
-      let reqOptions;
-      if (plan.modeType === "L4") {
-        const descriptor = getCachedDescriptor(descriptorCache, parsedNode, candidate.ip, plan.optimizationTarget);
-        const headers = {
-          "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
-          "Cache-Control": "no-cache",
-        };
-        if (plan.speedSource === "cloudflare-official") {
-          headers.Referer = "https://speed.cloudflare.com/";
-        }
-        reqOptions = {
-          url: plan.speedUrl,
-          node: descriptor,
-          timeout: timeoutMs,
-          "auto-redirect": false,
-          "binary-mode": true,
-          headers,
-        };
-      } else {
-        const parsed = parseUrlPath(plan.speedUrl);
-        if (!parsed) {
-          return { ok: false, reason: "invalid-http-probe-url", bytes: 0, elapsedMs: 0, mbps: null, mibs: null };
-        }
-        const portSuffix = parsed.port ? `:${parsed.port}` : "";
-        reqOptions = {
-          url: `http://${candidate.ip}${portSuffix}${parsed.path}`,
-          node: "DIRECT",
-          timeout: timeoutMs,
-          "auto-redirect": false,
-          "binary-mode": true,
-          headers: {
-            Host: `${parsed.host}${portSuffix}`,
-            "User-Agent": "Loon-CF-Optimizer/1",
-            "Cache-Control": "no-cache",
-          },
-        };
+    async function runSingleThroughputProbe(candidate, config, plan, activeMethod, env) {
+      const parsed = parseUrlPath(plan.speedUrl);
+      if (!parsed) {
+        return { ok: false, reason: "no-http-speed-url", bytes: 0, elapsedMs: 0, mbps: null, mibs: null };
       }
+      const timeoutMs = config.preset.throughputTimeoutMs;
+      const portSuffix = parsed.port ? `:${parsed.port}` : "";
+
+      const reqOptions =
+        activeMethod === "https-node"
+          ? {
+              url: `http://${parsed.host}${portSuffix}${parsed.path}`,
+              node: buildInlineHttpsNode(candidate.ip, parsed.host),
+              timeout: timeoutMs,
+              "binary-mode": true,
+              headers: {
+                Host: `${parsed.host}${portSuffix}`,
+                "User-Agent": DEFAULT_SAFARI_UA,
+                "Cache-Control": "no-cache",
+              },
+            }
+          : {
+              url: `http://${candidate.ip}${portSuffix}${parsed.path}`,
+              node: "DIRECT",
+              timeout: timeoutMs,
+              "binary-mode": true,
+              headers: {
+                Host: `${parsed.host}${portSuffix}`,
+                "User-Agent": DEFAULT_SAFARI_UA,
+                "Cache-Control": "no-cache",
+              },
+            };
 
       const startedAt = Date.now();
       const res = await runtime.httpRequest("get", reqOptions, env, { retainBody: false });
-      const elapsedMs = Math.max(50, res.latencyMs || (Date.now() - startedAt));
+      const elapsedMs = Math.max(50, res.latencyMs || Date.now() - startedAt);
 
       if (!res.ok) {
         return {
@@ -2213,20 +2094,11 @@
           mibs: null,
         };
       }
-
       if (res.status === 429) {
         return { ok: false, reason: "rate-limited", status: 429, bytes: res.bytes, elapsedMs, mbps: null, mibs: null };
       }
       if (res.status !== 200) {
-        return {
-          ok: false,
-          reason: `http-${res.status}`,
-          status: res.status,
-          bytes: res.bytes,
-          elapsedMs,
-          mbps: null,
-          mibs: null,
-        };
+        return { ok: false, reason: `http-${res.status}`, status: res.status, bytes: res.bytes, elapsedMs, mbps: null, mibs: null };
       }
 
       const contentType = getHeaderCaseInsensitive(res.headers, "content-type").toLowerCase();
@@ -2234,127 +2106,218 @@
         return { ok: false, reason: "html-error-page", status: res.status, bytes: res.bytes, elapsedMs, mbps: null, mibs: null };
       }
 
+      const contentLengthHeader = Number.parseInt(getHeaderCaseInsensitive(res.headers, "content-length"), 10);
+      const minAcceptedBytes = Number.isFinite(contentLengthHeader) && contentLengthHeader > 0
+        ? Math.max(16 * 1024, Math.floor(contentLengthHeader * 0.95))
+        : 16 * 1024;
+
       if (res.bytes < minAcceptedBytes) {
-        return { ok: false, reason: "payload-too-small", status: res.status, bytes: res.bytes, elapsedMs, mbps: null, mibs: null };
+        return { ok: false, reason: "payload-incomplete", status: res.status, bytes: res.bytes, elapsedMs, mbps: null, mibs: null };
       }
 
       const seconds = elapsedMs / 1000;
-      const mbps = Number(((res.bytes * 8) / seconds / 1e6).toFixed(2));
-      const mibs = Number((res.bytes / (1024 * 1024) / seconds).toFixed(2));
       return {
         ok: true,
         reason: "ok",
         status: res.status,
         bytes: res.bytes,
         elapsedMs,
-        mbps,
-        mibs,
+        mbps: Number(((res.bytes * 8) / seconds / 1e6).toFixed(2)),
+        mibs: Number((res.bytes / (1024 * 1024) / seconds).toFixed(2)),
+      };
+    }
+
+    function initCandidateState(item) {
+      return {
+        ip: item.ip,
+        source: item.source,
+        firstProbeOk: false,
+        firstProbeMs: null,
+        firstProbeReason: "",
+        httpReachable: false,
+        cloudflareEdgeObserved: false,
+        hostRoutingVerified: false,
+        httpsVerified: false,
+        colo: "",
+        cfRay: "",
+        attempts: 0,
+        successes: 0,
+        failures: 0,
+        timeouts: 0,
+        rateLimited: false,
+        followupLatencies: [],
+        throughputMbps: null,
+        throughputMiBs: null,
+        throughputBytes: 0,
+        throughputMs: null,
+        throughputStatus: "not-tested",
+        lastFailureReason: "",
       };
     }
 
     /**
-     * Execute Stage B (Coarse), Stage C (Stability), and Stage D (Serial Throughput).
+     * Execute Capability Detection -> Preflight -> Stage B -> Stage C -> Stage D.
      */
-    async function runStagedProbes(candidates, config, plan, parsedNode, env, rng = Math.random) {
+    async function runStagedProbes(candidates, config, plan, env, rng = Math.random) {
       const preset = config.preset;
       const budget = createBudgetController(preset);
       const candidateStates = new Map();
-      const descriptorCache = plan.modeType === "L4" ? new Map() : null;
+      const baselineSet = new Set(Array.isArray(config.currentIps) ? config.currentIps : config.currentIp ? [config.currentIp] : []);
 
       for (const item of candidates) {
-        candidateStates.set(item.ip, {
-          ip: item.ip,
-          source: item.source,
-          coldOk: false,
-          coldMs: null,
-          coldReason: "",
-          colo: "",
-          attempts: 0,
-          successes: 0,
-          failures: 0,
-          timeouts: 0,
-          rateLimited: false,
-          warmLatencies: [],
-          throughputMbps: null,
-          throughputMiBs: null,
-          throughputBytes: 0,
-          throughputMs: null,
-          throughputStatus: "not-tested",
-          lastFailureReason: "",
-        });
+        candidateStates.set(item.ip, initCandidateState(item));
       }
 
-      // Stage B: Low-cost Coarse Screening with bounded concurrency
+      let activeMethod = plan.requestedProbeMode === "https-node" ? "https-node" : "http-direct";
+      let capabilityNote = "";
+
+      if ((plan.requestedProbeMode === "auto" || plan.requestedProbeMode === "https-node") && candidates.length > 0) {
+        const cap = await probeHttpsNodeCapability(candidates[0], plan, env, budget);
+        if (cap.supported) {
+          activeMethod = "https-node";
+          capabilityNote = cap.detail;
+        } else if (plan.requestedProbeMode === "https-node") {
+          return {
+            rows: Array.from(candidateStates.values()),
+            edgeReferenceCandidates: [],
+            activeMethod: "https-node",
+            capabilityNote: cap.detail || cap.reason,
+            preflightAborted: true,
+            preflightReason: "https-node-unsupported",
+            preflightMessage: `原生 443 https 节点探测预检未通过 (${cap.reason})。可改用“诊断”排查或将 probe_mode 切换为 auto/http-direct。`,
+            systemicFailure: true,
+            budget: {
+              elapsedMs: budget.elapsedMs(),
+              requestsUsed: budget.requestsReserved,
+              requestsCompleted: budget.requestsCompleted,
+              bytesDownloaded: budget.appPayloadBytes,
+              rateLimitHits: budget.rateLimitHits,
+              abortedReason: budget.abortedReason,
+            },
+            finalistCount: 0,
+            earlyPrunedCount: 0,
+            debugSamples: cap.detail ? [cap.detail] : [],
+            throughputTestedAny: false,
+            throughputRateLimited: false,
+            throughputNote: "原生 443 探测未支持，已终止。",
+          };
+        } else {
+          activeMethod = "http-direct";
+          capabilityNote = `443原生探测不可用(${cap.reason})，自动切换 HTTP 80 DIRECT`;
+        }
+      }
+
       const debugSamples = [];
+      if (capabilityNote) debugSamples.push(`能力探测: ${capabilityNote}`);
       const seenSampleReasons = new Set();
-      const coarseLimiter = utils.createLimiter(preset.coarseConcurrency);
-      await Promise.all(
-        candidates.map((item) =>
-          coarseLimiter(async () => {
-            if (!budget.canSendRequest(preset.coarseTimeoutMs + 500)) return;
-            const outcome = await runSingleConnectivityProbe(
-              item,
-              config,
-              plan,
-              parsedNode,
-              preset.coarseTimeoutMs,
-              env,
-              descriptorCache
-            );
-            budget.recordResponse(outcome.res);
 
-            const st = candidateStates.get(item.ip);
-            st.attempts += 1;
-            if (outcome.ok) {
-              st.coldOk = true;
-              st.coldMs = outcome.res.latencyMs;
-              st.coldReason = outcome.reason;
-              st.successes += 1;
-              if (outcome.colo) st.colo = outcome.colo;
-            } else {
-              st.failures += 1;
-              if (outcome.reason === "timeout") st.timeouts += 1;
-              if (outcome.reason === "rate-limited") st.rateLimited = true;
-              st.coldReason = outcome.reason;
-              st.lastFailureReason = outcome.reason;
-            }
-            if (
-              debugSamples.length < 6 &&
-              (!seenSampleReasons.has(outcome.reason) || debugSamples.length < 3)
-            ) {
-              seenSampleReasons.add(outcome.reason);
-              const hintText = outcome.hint ? ` (${outcome.hint})` : "";
-              debugSamples.push(`${item.ip}: ${outcome.reason} ${outcome.res.latencyMs}ms${hintText}`);
-            }
-          })
-        )
-      );
+      async function executeFirstProbe(item) {
+        if (!budget.tryReserve(preset.coarseTimeoutMs + 500)) return;
+        const outcome = await runSingleConnectivityProbe(
+          item,
+          plan,
+          activeMethod,
+          preset.coarseTimeoutMs,
+          env
+        );
+        budget.recordCompletion(outcome.res);
 
-      // Select Stage B survivors (preserve currentIp if tested and ok, or top coarseKeep by coldMs)
-      const coarseSurvivors = Array.from(candidateStates.values())
-        .filter((st) => st.coldOk)
-        .sort((a, b) => (a.coldMs || 9999) - (b.coldMs || 9999));
+        const st = candidateStates.get(item.ip);
+        st.attempts += 1;
+        st.httpReachable = st.httpReachable || Boolean(outcome.httpReachable);
+        st.cloudflareEdgeObserved = st.cloudflareEdgeObserved || Boolean(outcome.cloudflareEdgeObserved);
+        st.hostRoutingVerified = st.hostRoutingVerified || Boolean(outcome.hostRoutingVerified);
+        st.httpsVerified = st.httpsVerified || Boolean(outcome.httpsVerified);
+        if (outcome.cfRay) st.cfRay = outcome.cfRay;
+        if (outcome.colo) st.colo = outcome.colo;
+
+        if (outcome.ok) {
+          st.firstProbeOk = true;
+          st.firstProbeMs = outcome.res.latencyMs;
+          st.firstProbeReason = outcome.reason;
+          st.successes += 1;
+        } else {
+          st.failures += 1;
+          if (outcome.reason === "timeout") st.timeouts += 1;
+          if (outcome.reason === "rate-limited") st.rateLimited = true;
+          st.firstProbeReason = outcome.reason;
+          st.lastFailureReason = outcome.reason;
+        }
+
+        if (
+          debugSamples.length < 7 &&
+          (!seenSampleReasons.has(outcome.reason) || debugSamples.length < 4)
+        ) {
+          seenSampleReasons.add(outcome.reason);
+          const hintText = outcome.hint ? ` (${outcome.hint})` : "";
+          debugSamples.push(`${item.ip}: ${outcome.reason} ${outcome.res.latencyMs}ms${hintText}`);
+        }
+      }
+
+      // Preflight batch
+      const preflightCount = Math.min(preset.preflightCount || 4, candidates.length);
+      const preflightBatch = candidates.slice(0, preflightCount);
+      const remainingBatch = candidates.slice(preflightCount);
+
+      const preflightLimiter = utils.createLimiter(preset.preflightConcurrency || 2);
+      await Promise.all(preflightBatch.map((item) => preflightLimiter(() => executeFirstProbe(item))));
+
+      const preflightStates = preflightBatch.map((item) => candidateStates.get(item.ip));
+      const preflightVerifiedCount = preflightStates.filter((s) => s.firstProbeOk).length;
+      const preflight1003Count = preflightStates.filter((s) => s.firstProbeReason === "cf-direct-ip-denied").length;
+      const preflightWafCount = preflightStates.filter((s) => s.firstProbeReason === "cf-waf-403").length;
+
+      let preflightAborted = false;
+      let preflightReason = "";
+      let preflightMessage = "";
+
+      if (preflightVerifiedCount === 0 && (preflight1003Count > 0 || preflightWafCount > 0)) {
+        preflightAborted = true;
+        preflightReason = preflight1003Count >= preflightWafCount ? "l1-host-unverified-1003" : "l1-waf-blocked";
+        preflightMessage = preflight1003Count >= preflightWafCount
+          ? `HTTP 探测收到 Cloudflare 1003 边缘拒绝（Host "${plan.probeDomain}" 未能在 http://<IP> 下通过边缘路由验证），已提前停止扫描。请运行“CF Optimizer · 网络能力诊断”确认环境。`
+          : `HTTP 探测被 "${plan.probeDomain}" WAF/验证页拦截 (403)，已提前停止扫描。请更换“测速业务域名(probe_domain)”（如 cloudflare.com）。`;
+      }
+
+      // Stage B: Remaining candidates
+      if (!preflightAborted && remainingBatch.length > 0) {
+        const coarseLimiter = utils.createLimiter(preset.coarseConcurrency);
+        await Promise.all(remainingBatch.map((item) => coarseLimiter(() => executeFirstProbe(item))));
+      }
+
+      const allFirstProbeStates = Array.from(candidateStates.values()).filter((st) => st.attempts > 0);
+      const systemicFailure =
+        preflightAborted ||
+        (allFirstProbeStates.length > 0 && allFirstProbeStates.every((st) => !st.httpReachable && !st.firstProbeOk));
+
+      const edgeReferenceCandidates = allFirstProbeStates
+        .filter((st) => !st.firstProbeOk && st.httpReachable && st.cloudflareEdgeObserved)
+        .sort((a, b) => (a.firstProbeMs || 9999) - (b.firstProbeMs || 9999));
+
+      const coarseSurvivors = allFirstProbeStates
+        .filter((st) => st.firstProbeOk)
+        .sort((a, b) => (a.firstProbeMs || 9999) - (b.firstProbeMs || 9999));
 
       const finalists = coarseSurvivors.slice(0, preset.coarseKeep);
-      if (config.currentIp) {
-        const cur = candidateStates.get(config.currentIp);
-        if (cur && cur.coldOk && !finalists.some((f) => f.ip === cur.ip)) {
+      for (const baseIp of baselineSet) {
+        const cur = candidateStates.get(baseIp);
+        if (cur && cur.firstProbeOk && !finalists.some((f) => f.ip === cur.ip)) {
           finalists.push(cur);
         }
       }
 
-      // Stage C: Shuffled Multi-Round Stability Retest with early pruning for hopeless finalists
-      const stabilityConcurrency = Math.min(4, preset.coarseConcurrency);
+      // Stage C: Shuffled multi-round stability retest with exact 2/3 early pruning
+      const stabilityConcurrency = Math.min(preset.stabilityConcurrency || 3, preset.coarseConcurrency);
       const stabilityLimiter = utils.createLimiter(stabilityConcurrency);
       const maxTotalAttempts = 1 + preset.stabilityRounds;
-      const maxAllowedFailures = Math.floor(maxTotalAttempts * (1 - 0.67));
       const prunedIps = new Set();
 
       for (let round = 0; round < preset.stabilityRounds; round += 1) {
-        if (!finalists.length || !budget.canSendRequest(preset.stabilityTimeoutMs + 500)) break;
+        if (preflightAborted || !finalists.length || !budget.canReserve(preset.stabilityTimeoutMs + 500)) break;
         const activeFinalists = [];
         for (const st of finalists) {
-          if (!st.rateLimited && (st.ip === config.currentIp || st.failures <= maxAllowedFailures)) {
+          const maxAllowedFailures = Math.floor(maxTotalAttempts / 3);
+          if (!st.rateLimited && (baselineSet.has(st.ip) || st.failures <= maxAllowedFailures)) {
             activeFinalists.push(st);
           } else {
             prunedIps.add(st.ip);
@@ -2365,21 +2328,19 @@
         await Promise.all(
           roundOrder.map((st) =>
             stabilityLimiter(async () => {
-              if (!budget.canSendRequest(preset.stabilityTimeoutMs + 500)) return;
+              if (!budget.tryReserve(preset.stabilityTimeoutMs + 500)) return;
               const outcome = await runSingleConnectivityProbe(
                 st,
-                config,
                 plan,
-                parsedNode,
+                activeMethod,
                 preset.stabilityTimeoutMs,
-                env,
-                descriptorCache
+                env
               );
-              budget.recordResponse(outcome.res);
+              budget.recordCompletion(outcome.res);
               st.attempts += 1;
               if (outcome.ok) {
                 st.successes += 1;
-                st.warmLatencies.push(outcome.res.latencyMs);
+                st.followupLatencies.push(outcome.res.latencyMs);
                 if (!st.colo && outcome.colo) st.colo = outcome.colo;
               } else {
                 st.failures += 1;
@@ -2392,12 +2353,11 @@
         );
       }
 
-      // Summarize stability stats for each candidate
-      const rows = Array.from(candidateStates.values()).map((st) => {
-        const allLatencies = st.warmLatencies.length
-          ? st.warmLatencies
-          : st.coldMs !== null
-          ? [st.coldMs]
+      const rows = allFirstProbeStates.map((st) => {
+        const allLatencies = st.followupLatencies.length
+          ? st.followupLatencies
+          : st.firstProbeMs !== null
+          ? [st.firstProbeMs]
           : [];
         const medianMs = utils.median(allLatencies);
         const maxMs = allLatencies.length ? Math.max(...allLatencies) : null;
@@ -2412,21 +2372,20 @@
         };
       });
 
-      // Pre-sort healthy finalists for serial Stage D throughput test
       const throughputEligible = rows
-        .filter((r) => r.warmLatencies.length > 0 && r.successRate >= 0.67 && !r.rateLimited)
+        .filter((r) => r.followupLatencies.length > 0 && r.successes * 3 >= r.attempts * 2 && !r.rateLimited)
         .sort((a, b) => {
           if (b.successRate !== a.successRate) return b.successRate - a.successRate;
           return (a.medianMs || 9999) - (b.medianMs || 9999);
         })
         .slice(0, preset.throughputTop);
 
-      if (config.currentIp) {
-        const curRow = rows.find((r) => r.ip === config.currentIp);
+      for (const baseIp of baselineSet) {
+        const curRow = rows.find((r) => r.ip === baseIp);
         if (
           curRow &&
-          curRow.successRate >= 0.67 &&
-          curRow.warmLatencies.length > 0 &&
+          curRow.successes * 3 >= curRow.attempts * 2 &&
+          curRow.followupLatencies.length > 0 &&
           !throughputEligible.some((r) => r.ip === curRow.ip)
         ) {
           throughputEligible.push(curRow);
@@ -2437,24 +2396,23 @@
       let throughputTestedAny = false;
       let throughputRateLimited = false;
 
-      if (!config.speed) {
-        throughputNote = "已关闭吞吐量复测，仅按可用性与稳定性排序";
-      } else if (plan.optimizationTarget === "uplink") {
-        throughputNote = "XHTTP CDN 上行独立优化模式（下载经直连下行端，未测试下载吞吐量）";
+      if (preflightAborted) {
+        throughputNote = preflightMessage;
+      } else if (!config.speed) {
+        throughputNote = "已跳过下载吞吐测试，按可用率、延迟中位数与抖动优选。";
       } else if (!plan.speedUrl) {
-        throughputNote = "吞吐量未测试（普通模式受限于 Loon API 无法固定 IP 进行 HTTPS 测速）";
+        throughputNote =
+          "吞吐未测：Loon DIRECT 无法在无代理节点条件下固定 IP 测试 HTTPS 下载，且未填写可用 http:// 测速文件 URL；已如实跳过且不伪造带宽。";
       } else if (!throughputEligible.length) {
-        throughputNote = "无满足稳定性门槛的候选进入吞吐量复测";
+        throughputNote = "无满足稳定性门槛的候选进入吞吐量复测。";
       } else {
-        // Stage D: Strictly serial throughput test to prevent self-contention
         for (const row of throughputEligible) {
-          const estBytes = plan.speedSource === "cloudflare-official" ? preset.downloadBytes : 64 * 1024;
-          if (!budget.canSendRequest(preset.throughputTimeoutMs + 500, estBytes)) {
+          if (!budget.tryReserve(preset.throughputTimeoutMs + 500, 64 * 1024)) {
             if (!throughputNote) throughputNote = budget.abortedReason || "已达流量或时间预算上限，部分候选未测吞吐量";
             break;
           }
-          const tp = await runSingleThroughputProbe(row, config, plan, parsedNode, env, descriptorCache);
-          budget.recordResponse({ bytes: tp.bytes || 0, status: tp.status || 0 });
+          const tp = await runSingleThroughputProbe(row, config, plan, activeMethod, env);
+          budget.recordCompletion({ bytes: tp.bytes || 0, status: tp.status || 0 });
           if (tp.ok) {
             row.throughputMbps = tp.mbps;
             row.throughputMiBs = tp.mibs;
@@ -2472,18 +2430,24 @@
           }
         }
         if (!throughputNote && !throughputTestedAny) {
-          throughputNote = "吞吐量测试未能获取有效响应，已降级为稳定性排序";
+          throughputNote = "自定义 HTTP 测速端点未能返回有效 200 大体积响应（或被重定向），已安全降级为稳定性排序。";
         }
       }
 
-      if (descriptorCache) descriptorCache.clear();
-
       return {
         rows,
+        edgeReferenceCandidates,
+        activeMethod,
+        capabilityNote,
+        preflightAborted,
+        preflightReason,
+        preflightMessage,
+        systemicFailure,
         budget: {
           elapsedMs: budget.elapsedMs(),
-          requestsUsed: budget.requestsUsed,
-          bytesDownloaded: budget.bytesDownloaded,
+          requestsUsed: budget.requestsReserved,
+          requestsCompleted: budget.requestsCompleted,
+          bytesDownloaded: budget.appPayloadBytes,
           rateLimitHits: budget.rateLimitHits,
           abortedReason: budget.abortedReason,
         },
@@ -2497,14 +2461,18 @@
     }
 
     return {
-      DEFAULT_L4_CONNECTIVITY_URL,
-      DEFAULT_L4_SPEED_URL,
+      DEFAULT_PROBE_DOMAIN,
+      DEFAULT_SPEED_HOST,
       DEFAULT_SAFARI_UA,
       createBudgetController,
+      parseColoFromCfRay,
       parseCloudflareTrace,
-      evaluateL1Response,
-      evaluateL4Response,
+      buildInlineHttpsNode,
+      buildInlineHttpNode,
+      parseUrlPath,
+      evaluateEdgeResponse,
       buildProbePlan,
+      probeHttpsNodeCapability,
       runSingleConnectivityProbe,
       runSingleThroughputProbe,
       runStagedProbes,
@@ -2515,13 +2483,21 @@
   const _mod_scoring = (function () {
     /**
      * Hard-gate filtering, outlier-resistant normalization, transparent weighted scoring,
-     * /24 diversity-aware top-K selection, and current-IP comparison.
+     * /24 diversity-aware top-K selection, and multi-baseline current-IP comparison.
      */
 
     const utils = _mod_utils;
 
-    const MIN_SUCCESS_RATE = 0.67;
+    const MIN_SUCCESS_RATE = 2 / 3;
     const MAX_ACCEPTABLE_MEDIAN_MS = 2500;
+
+    function meetsMinSuccessRatio(row) {
+      if (!row || !row.attempts || row.attempts <= 0) return false;
+      if (typeof row.successes === "number") {
+        return row.successes * 3 >= row.attempts * 2;
+      }
+      return Number(row.successRate) >= MIN_SUCCESS_RATE - 1e-6;
+    }
 
     function normalizeLowIsBetter(val, allValues) {
       if (!allValues.length || val === null || val === undefined) return 0;
@@ -2558,7 +2534,7 @@
       if (row.rateLimited) {
         return { passed: false, reason: "触发限流 (429)" };
       }
-      if (row.successRate < MIN_SUCCESS_RATE) {
+      if (!meetsMinSuccessRatio(row)) {
         return { passed: false, reason: `成功率不足 (${Math.round(row.successRate * 100)}%)` };
       }
       if (row.medianMs === null || row.medianMs > MAX_ACCEPTABLE_MEDIAN_MS) {
@@ -2570,28 +2546,33 @@
       return { passed: true, reason: "通过" };
     }
 
-    function scoreAndRank(probeResult, config, plan) {
+    function resolveCredibilityLabel(activeMethod, useThroughput, partialRun) {
+      if (activeMethod === "https-node") {
+        const suffix = useThroughput ? "+测速" : "";
+        return partialRun ? `L2-HTTPS443${suffix}(部分)` : `L2-HTTPS443${suffix}`;
+      }
+      if (useThroughput) {
+        return partialRun ? "L1-HTTP80+测速(部分)" : "L1-HTTP80+测速";
+      }
+      return partialRun ? "L1-HTTP80(部分)" : "L1-HTTP80";
+    }
+
+    function scoreAndRank(probeResult, config) {
       const rows = Array.isArray(probeResult.rows) ? probeResult.rows : [];
       const partialRun = Boolean(probeResult.budget && probeResult.budget.abortedReason);
 
       const throughputWinners = rows.filter(
-        (r) => r.throughputMbps !== null && r.throughputMbps > 0 && r.successRate >= MIN_SUCCESS_RATE
+        (r) => r.throughputMbps !== null && r.throughputMbps > 0 && meetsMinSuccessRatio(r)
       );
 
-      // Only incorporate throughput into unified scoring when throughput testing actually
-      // completed without endpoint 429 rate-limit aborting mid-cohort.
       const useThroughput = Boolean(
         probeResult.throughputTestedAny &&
         !probeResult.throughputRateLimited &&
-        throughputWinners.length > 0 &&
-        plan.optimizationTarget !== "uplink"
+        throughputWinners.length > 0
       );
 
       const gatedRows = rows.map((row) => {
-        const gate = evaluateHardGates(row, {
-          partialRun,
-          requireThroughput: false,
-        });
+        const gate = evaluateHardGates(row, { partialRun, requireThroughput: false });
         return {
           ...row,
           passed: gate.passed,
@@ -2600,8 +2581,6 @@
         };
       });
 
-      // If throughput is enabled and some passing candidates succeeded on throughput while others
-      // explicitly failed throughput probe (not merely skipped due to top-K slice), reject failed ones.
       const finalGated = gatedRows.map((row) => {
         if (
           useThroughput &&
@@ -2618,8 +2597,6 @@
         return row;
       });
 
-      // When useThroughput is active, candidates that actually passed Stage D form the primary ranked cohort;
-      // passing candidates outside the Stage D slice remain secondary fallbacks only if fewer than `top` passed Stage D.
       const passing = finalGated.filter((r) => r.passed);
       const latencyPool = passing.map((r) => r.medianMs).filter((v) => v !== null);
       const madPool = passing.map((r) => r.madMs);
@@ -2630,14 +2607,13 @@
 
         const latScore = normalizeLowIsBetter(row.medianMs, latencyPool);
         const madScore = normalizeLowIsBetter(row.madMs, madPool);
-        const relScore = row.successRate;
+        const relScore = row.attempts > 0 ? row.successes / row.attempts : row.successRate;
 
         let score;
         if (useThroughput && row.throughputMbps !== null && row.throughputMbps > 0) {
           const spdScore = normalizeHighIsBetter(row.throughputMbps, speedPool);
           score = relScore * 0.35 + spdScore * 0.30 + latScore * 0.20 + madScore * 0.15;
         } else if (useThroughput) {
-          // Tested for connectivity/stability only (not in Stage D slice): cap strictly below Stage D winners
           score = (relScore * 0.45 + latScore * 0.35 + madScore * 0.20) * 0.55;
         } else {
           score = relScore * 0.45 + latScore * 0.35 + madScore * 0.20;
@@ -2658,8 +2634,14 @@
       const passingSorted = scoredRows.filter((r) => r.passed);
       const selected = selectTopDiverse(passingSorted, config.top);
 
-      const credibility = resolveCredibilityLabel(plan, useThroughput, partialRun);
-      const currentComparison = compareWithCurrentIp(selected, scoredRows, config.currentIp, useThroughput);
+      const activeMethod = probeResult.activeMethod || "http-direct";
+      const credibility = resolveCredibilityLabel(activeMethod, useThroughput, partialRun);
+      const baselineIps = Array.isArray(config.currentIps) && config.currentIps.length
+        ? config.currentIps
+        : config.currentIp
+        ? [config.currentIp]
+        : [];
+      const currentComparison = compareWithCurrentIps(selected, scoredRows, baselineIps, useThroughput);
 
       return {
         credibility,
@@ -2714,88 +2696,87 @@
       return selected;
     }
 
-    function resolveCredibilityLabel(plan, useThroughput, partialRun) {
-      if (plan.modeType === "L4") {
-        if (plan.optimizationTarget === "uplink") return partialRun ? "L4-上行(部分)" : "L4-上行";
-        if (useThroughput) return partialRun ? "L4(部分)" : "L4";
-        return partialRun ? "L4-稳定性(部分)" : "L4-稳定性";
-      }
-      if (useThroughput) return partialRun ? "L1-HTTP吞吐(部分)" : "L1-HTTP吞吐";
-      return partialRun ? "L1(部分)" : "L1";
-    }
+    function compareWithCurrentIps(selected, allRows, baselineIps, useThroughput) {
+      const ips = (Array.isArray(baselineIps) ? baselineIps : []).filter(Boolean);
+      if (!ips.length) return { hasCurrent: false, status: "none", message: "" };
 
-    function compareWithCurrentIp(selected, allRows, currentIp, useThroughput) {
-      if (!currentIp) return { hasCurrent: false, status: "none", message: "" };
-      const currentRow = allRows.find((r) => r.ip === currentIp);
-      if (!currentRow) return { hasCurrent: false, status: "not-tested", message: "当前 IP 未能参与有效对比" };
+      const currentRows = ips.map((ip) => allRows.find((r) => r.ip === ip)).filter(Boolean);
+      if (!currentRows.length) return { hasCurrent: false, status: "not-tested", message: "当前 IP 未能参与有效对比" };
 
-      if (!currentRow.passed) {
+      const healthyCurrent = currentRows.filter((r) => r.passed).sort((a, b) => b.score - a.score);
+
+      if (!healthyCurrent.length) {
         return {
           hasCurrent: true,
           status: "unhealthy",
-          currentRow,
-          message: `当前 IP (${currentIp}) 本轮未通过门槛 (${currentRow.gateReason})，建议替换`,
+          currentRow: currentRows[0],
+          message: `当前使用 IP (${ips.join(",")}) 本轮均未通过门槛 (${currentRows[0].gateReason})，建议替换`,
         };
       }
 
+      const currentBest = healthyCurrent[0];
       if (!selected.length) {
         return {
           hasCurrent: true,
           status: "keep",
-          currentRow,
-          message: `暂无更优候选，建议继续保留当前 IP (${currentIp})`,
+          currentRow: currentBest,
+          message: `暂无更优候选，建议继续保留当前 IP (${currentBest.ip})`,
         };
       }
 
       const best = selected[0];
-      if (best.ip === currentIp) {
+      if (ips.includes(best.ip)) {
         return {
           hasCurrent: true,
           status: "keep-best",
-          currentRow,
-          message: `当前 IP (${currentIp}) 在本轮实测中仍为最优，无需更换`,
+          currentRow: currentBest,
+          message: `当前使用 IP (${best.ip}) 在本轮实测中仍为最优，无需更换`,
         };
       }
 
       const latencyImproveRatio =
-        currentRow.medianMs > 0 ? (currentRow.medianMs - best.medianMs) / currentRow.medianMs : 0;
-      const latencyDiff = (currentRow.medianMs || 0) - (best.medianMs || 0);
+        currentBest.medianMs > 0 ? (currentBest.medianMs - best.medianMs) / currentBest.medianMs : 0;
+      const latencyDiff = (currentBest.medianMs || 0) - (best.medianMs || 0);
       const meaningfulLatencyGain =
-        latencyImproveRatio >= 0.10 && latencyDiff > Math.max(12, currentRow.madMs * 1.5);
+        latencyImproveRatio >= 0.10 && latencyDiff > Math.max(12, currentBest.madMs * 1.5);
 
       const speedImproveRatio =
-        useThroughput && currentRow.throughputMbps > 0 && best.throughputMbps > 0
-          ? (best.throughputMbps - currentRow.throughputMbps) / currentRow.throughputMbps
+        useThroughput && currentBest.throughputMbps > 0 && best.throughputMbps > 0
+          ? (best.throughputMbps - currentBest.throughputMbps) / currentBest.throughputMbps
           : 0;
       const meaningfulSpeedGain = speedImproveRatio >= 0.10;
-      const meaningfulScoreGain = best.score - currentRow.score >= 0.08;
+      const meaningfulScoreGain = best.score - currentBest.score >= 0.08;
 
       if (meaningfulLatencyGain || meaningfulSpeedGain || meaningfulScoreGain) {
         return {
           hasCurrent: true,
           status: "replace",
-          currentRow,
-          message: `最优候选 ${best.ip} 相比当前 ${currentIp} 具备明显改善，建议更新映射`,
+          currentRow: currentBest,
+          message: `最优候选 ${best.ip} 相比现用最优 ${currentBest.ip} 具备明显改善，建议更新映射`,
         };
       }
 
       return {
         hasCurrent: true,
         status: "keep",
-        currentRow,
-        message: `当前 IP (${currentIp}) 表现稳定，新候选改善幅度不足 10% 或仍在波动区间内，可暂不更换`,
+        currentRow: currentBest,
+        message: `现用 IP (${currentBest.ip}) 表现稳定，新候选改善幅度不足 10% 或仍在波动区间内，可暂不更换`,
       };
     }
 
     return {
       MIN_SUCCESS_RATE,
       MAX_ACCEPTABLE_MEDIAN_MS,
+      meetsMinSuccessRatio,
       normalizeLowIsBetter,
       normalizeHighIsBetter,
       evaluateHardGates,
+      resolveCredibilityLabel,
       scoreAndRank,
       selectTopDiverse,
-      compareWithCurrentIp,
+      compareWithCurrentIps,
+      compareWithCurrentIp: (selected, allRows, currentIp, useThroughput) =>
+        compareWithCurrentIps(selected, allRows, currentIp ? [currentIp] : [], useThroughput),
     };
   })();
 
@@ -2803,7 +2784,6 @@
   const _mod_formatter = (function () {
     /**
      * Host Map rule formatter, notification payload builder, and Loon HTML report renderer.
-     * Ensures strict domain/IP validation, zero config injection, and honest credibility labeling.
      */
 
     const utils = _mod_utils;
@@ -2870,19 +2850,14 @@
     }
 
     function credibilityDescription(credibility) {
-      if (String(credibility).startsWith("L4-上行")) {
-        return "L4 真实代理端到端验证（XHTTP 上行优化：已替换上行端并保留独立下行，未以直连下行速度评估上行）";
+      const label = String(credibility || "");
+      if (label.startsWith("L2-HTTPS443")) {
+        return "L2 原生 443 TLS+SNI+严格证书校验优选（无用户代理节点，已通过错 SNI 负对照验证）";
       }
-      if (String(credibility).startsWith("L4-稳定性")) {
-        return "L4 真实代理端到端稳定性验证（TLS+SNI+代理协议已验证；吞吐未测试或已降级）";
+      if (label.startsWith("L1-HTTP80+测速")) {
+        return "L1 HTTP 80 DIRECT 直连 + 显式 HTTP 探针小流量测速（未涵盖 443 TLS 握手）";
       }
-      if (String(credibility).startsWith("L4")) {
-        return "L4 真实代理端到端优选（含固定 IP 连接、TLS/SNI 校验、代理协议与小流量应用层吞吐）";
-      }
-      if (String(credibility).startsWith("L1-HTTP吞吐")) {
-        return "L1 基础 HTTP 边缘参考（普通模式受限于 Loon API 无法固定 IP 进行 TLS/HTTPS 测速，吞吐仅代表显式 HTTP 探针）";
-      }
-      return "L1 基础 HTTP 边缘可达性参考（普通模式受限于 Loon API 无法固定 IP 验证 443 TLS/SNI，仅供参考）";
+      return "L1 HTTP 80 DIRECT 直连边缘可达性与端到端 RTT 优选（受限于 Loon Script API，纯脚本层无法原生无节点直测 TCP 443 SYN-ACK 或固定 IP HTTPS 下载）";
     }
 
     function formatDebugLinesForNotification(debugLogs, maxChars = 1100) {
@@ -2917,13 +2892,12 @@
     function buildSuccessResultPayload(params) {
       const {
         domain,
+        probeDomain,
         hostMapping,
         ranking,
         probeResult,
-        plan,
-        config,
-        notes = [],
         debugLogs = [],
+        notes = [],
         isHistorical = false,
         testedAt = Date.now(),
       } = params;
@@ -2934,22 +2908,27 @@
         : formatDurationSec(probeResult && probeResult.budget ? probeResult.budget.elapsedMs : 0);
       const candidateCount = isHistorical
         ? params.candidateCount || 0
-        : (probeResult && probeResult.rows ? probeResult.rows.length : 0);
+        : probeResult && probeResult.rows
+        ? probeResult.rows.length
+        : 0;
       const passedCount = isHistorical
         ? params.passedCount || selected.length
-        : (ranking.rankedPassing ? ranking.rankedPassing.length : selected.length);
+        : ranking.rankedPassing
+        ? ranking.rankedPassing.length
+        : selected.length;
 
-      const summaryLines = isHistorical && Array.isArray(params.summaryLines)
-        ? params.summaryLines
-        : selected.map(formatMetricSummary);
+      const summaryLines =
+        isHistorical && Array.isArray(params.summaryLines)
+          ? params.summaryLines
+          : selected.map(formatMetricSummary);
 
       const title = isHistorical ? "[历史结果] Cloudflare IP 优选记录" : "Cloudflare IP 优选完成";
       const subtitle = isHistorical
-        ? `历史记录 (${formatAgeText(testedAt)}) · 可信度 ${ranking.credibility}`
-        : `可信度 ${ranking.credibility} · 点击通知复制规则`;
+        ? `历史记录 (${formatAgeText(testedAt)}) · ${ranking.credibility}`
+        : `${ranking.credibility} · 点击通知复制规则`;
 
       const bodyLines = [
-        `域名：${domain}`,
+        `映射域名：${domain}${probeDomain && probeDomain !== domain ? ` (测速域: ${probeDomain})` : ""}`,
         `候选：${candidateCount}  通过：${passedCount}  保留：${hostMapping.ips.length}  耗时：${elapsedSec}秒`,
         "",
         ...summaryLines,
@@ -2979,19 +2958,20 @@
             )}</div>`
           : "";
 
-      const badgeColor = String(ranking.credibility).startsWith("L4") ? "#00a86b" : "#ff9500";
+      const badgeColor = String(ranking.credibility).startsWith("L2") ? "#00a86b" : "#ff9500";
       const htmlMessage = `
       <div style="font-family:-apple-system;padding:14px;line-height:1.5">
         <div style="font-size:17px;font-weight:700;color:#111">${utils.escapeHtml(title)}</div>
         <div style="margin-top:4px;font-size:12px;color:${badgeColor}">
-          <b>可信度：${utils.escapeHtml(ranking.credibility)}</b>
+          <b>分级：${utils.escapeHtml(ranking.credibility)}</b>
           ${isHistorical ? ` · <span>记录于 ${utils.escapeHtml(formatAgeText(testedAt))}</span>` : ""}
         </div>
         <div style="font-size:11px;color:#666;margin-top:2px">${utils.escapeHtml(
           credibilityDescription(ranking.credibility)
         )}</div>
         <hr style="border:none;border-top:1px solid #e5e5ea;margin:10px 0">
-        <div style="font-size:13px"><b>目标域名：</b>${utils.escapeHtml(domain)}</div>
+        <div style="font-size:13px"><b>Host 映射域名：</b>${utils.escapeHtml(domain)}</div>
+        ${probeDomain ? `<div style="font-size:12px;color:#555"><b>测速业务域名：</b>${utils.escapeHtml(probeDomain)}</div>` : ""}
         <div style="font-size:12px;color:#555;margin-top:2px">
           候选 ${candidateCount} · 通过 ${passedCount} · 保留 ${hostMapping.ips.length} · 耗时 ${elapsedSec}秒
         </div>
@@ -3013,7 +2993,7 @@
         ${notesHtml}
         ${buildDebugHtmlBlock(debugLogs)}
         <div style="margin-top:10px;font-size:11px;color:#8e8e93">
-          提示：脚本不会自动修改你的 Loon 配置文件。点击通知可尝试复制规则并打开编辑页；若设备未自动写入剪贴板，请直接长按上方代码块复制。
+          提示：脚本纯本地运行且不会自动修改你的 Loon 配置。点击通知可尝试复制规则并打开编辑页；若设备未自动写入剪贴板，请直接长按上方代码块复制。
         </div>
       </div>`;
 
@@ -3040,20 +3020,22 @@
         timeout: 0,
         tls: 0,
         rateLimited: 0,
-        forbidden1003: 0,
-        forbiddenWaf: 0,
+        cf1003: 0,
+        cfWaf: 0,
+        httpsProxy400: 0,
         forbidden: 0,
         network: 0,
         other: 0,
       };
       for (const r of rows || []) {
         if (r.passed) continue;
-        const reason = String(r.lastFailureReason || r.gateReason || "");
+        const reason = String(r.lastFailureReason || r.firstProbeReason || r.gateReason || "");
         if (reason.includes("timeout")) counts.timeout += 1;
         else if (reason.includes("tls")) counts.tls += 1;
         else if (reason.includes("429") || reason.includes("rate-limited")) counts.rateLimited += 1;
-        else if (reason === "http-403-1003") counts.forbidden1003 += 1;
-        else if (reason === "http-403-waf") counts.forbiddenWaf += 1;
+        else if (reason === "cf-direct-ip-denied") counts.cf1003 += 1;
+        else if (reason === "cf-waf-403") counts.cfWaf += 1;
+        else if (reason === "https-proxy-form-400") counts.httpsProxy400 += 1;
         else if (reason.includes("403")) counts.forbidden += 1;
         else if (reason.includes("network")) counts.network += 1;
         else counts.other += 1;
@@ -3062,29 +3044,48 @@
       if (counts.timeout) parts.push(`超时 ${counts.timeout}`);
       if (counts.tls) parts.push(`TLS 校验失败 ${counts.tls}`);
       if (counts.rateLimited) parts.push(`限流 429 (${counts.rateLimited})`);
-      if (counts.forbidden1003) parts.push(`403/1003(Host未生效或非CF) ${counts.forbidden1003}`);
-      if (counts.forbiddenWaf) parts.push(`403/WAF拦截 ${counts.forbiddenWaf}`);
-      if (counts.forbidden) parts.push(`拒绝 403 (${counts.forbidden})`);
+      if (counts.cf1003) parts.push(`CF 1003 边缘拒绝(路由未验证) ${counts.cf1003}`);
+      if (counts.cfWaf) parts.push(`CF WAF 拦截 ${counts.cfWaf}`);
+      if (counts.httpsProxy400) parts.push(`443绝对URI被拒 ${counts.httpsProxy400}`);
+      if (counts.forbidden) parts.push(`HTTP 403 (${counts.forbidden})`);
       if (counts.network) parts.push(`连接失败 ${counts.network}`);
       if (counts.other) parts.push(`其他异常 ${counts.other}`);
       return parts.join(" · ") || "无可用样本";
     }
 
-    function buildErrorPayload(title, summary, details = [], debugLogs = []) {
-      const debugText = formatDebugLinesForNotification(debugLogs, 1000);
-      const bodyParts = [summary, ...details];
-      if (debugText) bodyParts.push("", debugText);
+    function buildEdgeReferenceHtml(edgeRefs) {
+      if (!Array.isArray(edgeRefs) || !edgeRefs.length) return "";
+      const list = edgeRefs.slice(0, 6).map(
+        (r) =>
+          `• ${utils.escapeHtml(r.ip)}${r.colo ? ` [${utils.escapeHtml(r.colo)}]` : ""} · ${r.firstProbeMs}ms (${utils.escapeHtml(r.firstProbeReason)})`
+      );
+      return `
+        <div style="margin-top:10px;padding:8px;background:#fff8e1;border-radius:6px;font-size:12px;color:#664d03">
+          <b>待验证边缘参考（仅收到 CF 1003/403，尚未通过路由验证，不作为推荐 Host 规则输出）：</b>
+          ${list.map((line) => `<div>${line}</div>`).join("")}
+        </div>`;
+    }
+
+    function buildErrorPayload(title, summary, details = [], debugLogs = [], options = {}) {
+      const shortSummaryLine = options.compactNotificationBody || "";
+      const debugText = formatDebugLinesForNotification(debugLogs, 850);
+      const bodyParts = shortSummaryLine
+        ? [shortSummaryLine, debugText].filter(Boolean)
+        : debugText
+        ? [summary, details[0] || "", "", debugText]
+        : [summary, ...details];
 
       const detailHtml = details.length
         ? `<div style="margin-top:8px;font-size:12px;color:#555;text-align:left">${details
             .map((d) => `<div>• ${utils.escapeHtml(d)}</div>`)
             .join("")}</div>`
         : "";
+      const edgeRefHtml = buildEdgeReferenceHtml(options.edgeReferenceCandidates);
       return {
         notification: {
           title,
-          subtitle: "未修改任何现有配置与历史有效结果",
-          body: bodyParts.filter(Boolean).join("\n"),
+          subtitle: options.subtitle || "未修改任何现有配置与历史有效结果",
+          body: bodyParts.filter((x) => x !== undefined && x !== null).join("\n").trim(),
           attach: null,
         },
         donePayload: {
@@ -3095,6 +3096,7 @@
             <div style="font-size:17px;font-weight:700;color:#ff3b30">${utils.escapeHtml(title)}</div>
             <div style="margin-top:6px;font-size:13px;color:#111">${utils.escapeHtml(summary)}</div>
             ${detailHtml}
+            ${edgeRefHtml}
             ${buildDebugHtmlBlock(debugLogs)}
           </div>`,
         },
@@ -3108,9 +3110,289 @@
       formatAgeText,
       credibilityDescription,
       formatDebugLinesForNotification,
+      buildDebugHtmlBlock,
       buildSuccessResultPayload,
       summarizeFailures,
       buildErrorPayload,
+    };
+  })();
+
+  // --- src/diagnose.js ---
+  const _mod_diagnose = (function () {
+    /**
+     * Independent minimal network & Loon API diagnostic probe (Cases A-G + Neg controls).
+     * Zero proxy-node dependencies; strictly validates DIRECT / built-in http & https inline nodes.
+     */
+
+    const utils = _mod_utils;
+    const runtime = _mod_runtime;
+    const probe = _mod_probe;
+
+    const DEFAULT_IP_A = "104.16.132.229";
+    const DEFAULT_IP_B = "172.64.155.209";
+    const NEGATIVE_CONTROL_IP = "192.0.2.1"; // RFC 5737 TEST-NET-1
+
+    function extractTraceField(body, key) {
+      const m = String(body || "").match(new RegExp(`^${key}=(.+)$`, "m"));
+      return m ? m[1].trim() : "";
+    }
+
+    async function runHttpDiagCase(label, url, options = {}, env) {
+      const res = await runtime.httpRequest(
+        "get",
+        {
+          url,
+          timeout: options.timeout || 3500,
+          ...options,
+        },
+        env,
+        { retainBody: true, maxRetainedChars: 4096 }
+      );
+      const headers = res.headers || {};
+      const server = headers.server || headers.Server || "";
+      const cfRay = headers["cf-ray"] || headers["CF-Ray"] || "";
+      const location = headers.location || headers.Location || "";
+      const snippet = String(res.body || "")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 70);
+
+      return {
+        label,
+        url,
+        ok: res.ok,
+        status: res.status,
+        errorType: res.errorType,
+        errorMessage: res.errorMessage,
+        latencyMs: res.latencyMs,
+        server,
+        cfRay,
+        location,
+        colo: extractTraceField(res.body, "colo") || probe.parseColoFromCfRay(cfRay),
+        traceIp: extractTraceField(res.body, "ip"),
+        snippet,
+      };
+    }
+
+    function summarizeCaseLine(c) {
+      const statusText = c.ok ? `HTTP ${c.status}` : `${c.errorType || "err"}`;
+      const parts = [`[${c.label}] ${statusText} ${c.latencyMs}ms`];
+      if (c.server) parts.push(`srv=${c.server}`);
+      if (c.cfRay) parts.push(`ray=${c.cfRay}`);
+      if (c.colo) parts.push(`colo=${c.colo}`);
+      if (c.location) parts.push(`loc=${c.location.slice(0, 45)}`);
+      if (c.snippet && (c.status === 403 || c.status === 400 || !c.ok)) parts.push(`body="${c.snippet}"`);
+      if (!c.ok && c.errorMessage) parts.push(`msg="${c.errorMessage.slice(0, 50)}"`);
+      return parts.join(" | ");
+    }
+
+    function diagnoseHostAndTlsBehavior(caseC, caseD, caseE, caseG1, caseG2, caseG3) {
+      const is1003 = (c) => c.status === 403 && /1003|direct ip/i.test(c.snippet || "");
+      const parts = [];
+
+      if (caseG2 && (caseG2.status === 200 || caseG2.status === 204 || caseG2.status === 301 || caseG2.status === 308) && caseG3 && !caseG3.ok) {
+        parts.push("原生443 https 节点验证可用(SNI+证书校验有效)");
+      } else if (caseG2 && caseG2.ok && (caseG2.server || caseG2.cfRay)) {
+        parts.push(`原生443 https 节点返回 HTTP ${caseG2.status} (${caseG2.cfRay || caseG2.server})`);
+      } else if (caseG2) {
+        parts.push(`原生443 https 节点受限(${caseG2.errorType || caseG2.status})`);
+      }
+
+      if (caseC.ok && !caseE.ok && is1003(caseE)) {
+        parts.push("DIRECT Host 头透传正常");
+      } else if (is1003(caseC) && is1003(caseD) && is1003(caseE)) {
+        if (caseG1 && caseG1.ok && !is1003(caseG1)) {
+          parts.push(`DIRECT http://<IP> 返回1003，但内联 http 节点可通 (HTTP ${caseG1.status})`);
+        } else {
+          parts.push("C(正确Host)/D(无Host)/E(错误Host)均返回 CF 1003：客户端 http://<IP> 未透传 Host 或测试域未开启 CF 代理");
+        }
+      } else if (caseC.status === 403 && caseC.cfRay) {
+        parts.push(`C 返回 HTTP 403 (${caseC.snippet || "CF拦截"})`);
+      } else if (!caseC.ok) {
+        parts.push(`C(port 80) 不可达 (${caseC.errorType || "network"})`);
+      }
+
+      return parts.join("；") || "请结合 A–G 各行响应核对网络能力。";
+    }
+
+    async function runNetworkDiagnostics(params = {}, env = globalThis) {
+      const probeDomain = utils.normalizeDomain(params.probeDomain || params.domain || "") || "cloudflare.com";
+      const ipA = utils.isValidIPv4(params.ipA || "") ? params.ipA : DEFAULT_IP_A;
+      const ipB = utils.isValidIPv4(params.ipB || "") ? params.ipB : DEFAULT_IP_B;
+
+      const rt = runtime.detectRuntime(env);
+
+      let storeOk = false;
+      if (rt.hasPersistentStore) {
+        const marker = `diag-${Date.now()}`;
+        runtime.safeStoreWrite(marker, "CF_OPT_POC_TMP", env);
+        storeOk = runtime.safeStoreRead("CF_OPT_POC_TMP", env) === marker;
+        runtime.safeStoreWrite("", "CF_OPT_POC_TMP", env);
+      }
+
+      const dnsResult = rt.hasDnsQuery
+        ? await runtime.dnsQuery(probeDomain, env, 3000)
+        : { ok: false, status: "unavailable", reason: "dns-api-unavailable", addresses: [], ipv6Count: 0, cnames: [], fromCache: false };
+
+      const cidrRuleCheck = await runHttpDiagCase(
+        "Rule-CIDR",
+        "https://www.cloudflare.com/ips-v4",
+        { timeout: 6000, headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+
+      const direct1111 = await runHttpDiagCase(
+        "Ctrl:1.1.1.1+DIRECT",
+        "http://1.1.1.1/cdn-cgi/trace",
+        { node: "DIRECT", headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const caseA = await runHttpDiagCase(
+        "A:域名HTTPS+DIRECT",
+        `https://${probeDomain}/cdn-cgi/trace`,
+        { node: "DIRECT", headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const caseB = await runHttpDiagCase(
+        "B:域名HTTP+DIRECT",
+        `http://${probeDomain}/cdn-cgi/trace`,
+        { node: "DIRECT", headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const caseC = await runHttpDiagCase(
+        `C:IP(${ipA})+正确Host`,
+        `http://${ipA}/cdn-cgi/trace`,
+        { node: "DIRECT", headers: { Host: probeDomain, "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const caseD = await runHttpDiagCase(
+        `D:IP(${ipA})+无Host`,
+        `http://${ipA}/cdn-cgi/trace`,
+        { node: "DIRECT", headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const caseE = await runHttpDiagCase(
+        `E:IP(${ipA})+错误Host`,
+        `http://${ipA}/cdn-cgi/trace`,
+        { node: "DIRECT", headers: { Host: "invalid-cf-probe.invalid", "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const caseF = await runHttpDiagCase(
+        `F:IP(${ipA})HTTPS+证书校验`,
+        `https://${ipA}/cdn-cgi/trace`,
+        { node: "DIRECT", headers: { Host: probeDomain, "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+
+      // Native inline HTTP/HTTPS proxy node diagnostics (zero user node / zero credentials)
+      const caseG1 = await runHttpDiagCase(
+        `G1:HTTP节点80(${ipA})`,
+        `http://${probeDomain}/cdn-cgi/trace`,
+        { node: probe.buildInlineHttpNode(ipA), headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const caseG2 = await runHttpDiagCase(
+        `G2:HTTPS节点443+SNI(${ipA})`,
+        `http://${probeDomain}/cdn-cgi/trace`,
+        { node: probe.buildInlineHttpsNode(ipA, probeDomain), headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const caseG3 = await runHttpDiagCase(
+        `G3:HTTPS节点错SNI负对照`,
+        `http://${probeDomain}/cdn-cgi/trace`,
+        { node: probe.buildInlineHttpsNode(ipA, "invalid-cf-sni.invalid"), headers: { "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+
+      const caseB2 = await runHttpDiagCase(
+        `Ctrl:IP_B(${ipB})+Host`,
+        `http://${ipB}/cdn-cgi/trace`,
+        { node: "DIRECT", headers: { Host: probeDomain, "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+      const negCtrl = await runHttpDiagCase(
+        `Neg:${NEGATIVE_CONTROL_IP}`,
+        `http://${NEGATIVE_CONTROL_IP}/cdn-cgi/trace`,
+        { node: "DIRECT", headers: { Host: probeDomain, "User-Agent": probe.DEFAULT_SAFARI_UA } },
+        env
+      );
+
+      const hostConclusion = diagnoseHostAndTlsBehavior(caseC, caseD, caseE, caseG1, caseG2, caseG3);
+      const negPassed = !negCtrl.ok;
+
+      const lines = [
+        `Loon: ${rt.loonInfo.raw || "未知"} | 模式: ${rt.configSummary.runningModelLabel} | Store=${storeOk}`,
+        `DNS(${probeDomain}): status=${dnsResult.status} A=${dnsResult.addresses.join(",") || "无"} AAAA=${dnsResult.ipv6Count || 0} cache=${dnsResult.fromCache} srv=${dnsResult.server || "-"}`,
+        `结论: ${hostConclusion}`,
+        summarizeCaseLine(cidrRuleCheck),
+        summarizeCaseLine(direct1111),
+        summarizeCaseLine(caseA),
+        summarizeCaseLine(caseB),
+        summarizeCaseLine(caseC),
+        summarizeCaseLine(caseD),
+        summarizeCaseLine(caseE),
+        summarizeCaseLine(caseF),
+        summarizeCaseLine(caseG1),
+        summarizeCaseLine(caseG2),
+        summarizeCaseLine(caseG3),
+        summarizeCaseLine(caseB2),
+        `[Neg:${NEGATIVE_CONTROL_IP}] ${negPassed ? "预期失败(" + negCtrl.errorType + ")" : "⚠️意外连通，可能存在上游透明代理"}`,
+      ];
+
+      lines.forEach((line) => console.log(`[CF-Diagnose] ${line}`));
+
+      const notifyBody = [
+        `测速域: ${probeDomain} | Neg: ${negPassed ? "正常拦截" : "意外连通"}`,
+        `DNS: ${dnsResult.status}${dnsResult.addresses.length ? " (" + dnsResult.addresses.join(",") + ")" : ""}`,
+        `C(正Host): ${caseC.ok ? "HTTP " + caseC.status : caseC.status || caseC.errorType} | D(无Host): ${caseD.status || caseD.errorType} | E(错Host): ${caseE.status || caseE.errorType}`,
+        `G2(443原生节点): ${caseG2.ok ? "HTTP " + caseG2.status : caseG2.status || caseG2.errorType} | G3(错SNI): ${caseG3.ok ? "⚠️未拦截" : "拦截(" + caseG3.errorType + ")"}`,
+        `F(HTTPS直连IP): ${caseF.ok ? "意外通过" : "预期失败(" + (caseF.errorType || caseF.status) + ")"}`,
+        hostConclusion,
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const htmlMessage = `
+      <div style="font-family:-apple-system;padding:14px;line-height:1.5">
+        <div style="font-size:17px;font-weight:700">CF Optimizer · 网络能力诊断</div>
+        <div style="margin-top:4px;font-size:12px;color:#007aff">${utils.escapeHtml(hostConclusion)}</div>
+        <hr style="border:none;border-top:1px solid #e5e5ea;margin:10px 0">
+        <pre style="background:#f2f2f7;padding:10px;border-radius:8px;font-size:11px;white-space:pre-wrap">${utils.escapeHtml(
+          lines.join("\n")
+        )}</pre>
+      </div>`;
+
+      return {
+        rt,
+        storeOk,
+        dnsResult,
+        cidrRuleCheck,
+        cases: { caseA, caseB, caseC, caseD, caseE, caseF, caseG1, caseG2, caseG3, direct1111, caseB2, negCtrl },
+        negPassed,
+        hostConclusion,
+        lines,
+        notification: {
+          title: "CF Optimizer 网络能力诊断完成",
+          subtitle: `Neg=${negPassed ? "正常拦截" : "异常连通"} | C=${caseC.status || caseC.errorType} | G2=${caseG2.status || caseG2.errorType}`,
+          body: notifyBody,
+          attach: params.sampleRule ? { clipboard: params.sampleRule, openUrl: "loon://editconfig" } : null,
+        },
+        donePayload: {
+          title: "网络能力诊断完成",
+          content: `DNS=${dnsResult.status} | C=${caseC.status || caseC.errorType} | G2=${caseG2.status || caseG2.errorType} | Neg=${negPassed ? "拦截" : "异常"}`,
+          htmlMessage,
+        },
+      };
+    }
+
+    return {
+      DEFAULT_IP_A,
+      DEFAULT_IP_B,
+      NEGATIVE_CONTROL_IP,
+      runHttpDiagCase,
+      diagnoseHostAndTlsBehavior,
+      runNetworkDiagnostics,
     };
   })();
 
@@ -3118,22 +3400,19 @@
   const _mod_main = (function () {
     /**
      * Loon CF Optimizer main orchestrator.
-     * Supports four manual Generic Script actions:
-     * - optimize (default)
-     * - view-last
-     * - clear-history
-     * - update-cidrs
+     * Pure local, DIRECT-only Cloudflare IPv4 optimization & Host rule generation.
      */
 
     const utils = _mod_utils;
     const configMod = _mod_config;
     const runtime = _mod_runtime;
-    const nodeParser = _mod_node_parser;
     const candidatePool = _mod_candidate_pool;
     const probe = _mod_probe;
     const scoring = _mod_scoring;
     const history = _mod_history;
     const formatter = _mod_formatter;
+    const diagnose = _mod_diagnose;
+    const { SNAPSHOT_META } = _mod_cloudflare_ipv4;
 
     function createDebugCollector(enabled) {
       const logs = [];
@@ -3158,7 +3437,7 @@
         return formatter.buildErrorPayload(
           "暂无历史优选记录",
           "当前本地存储中还没有成功的 Cloudflare 优选结果。",
-          ["请先在插件参数中填写目标域名并执行“开始 Cloudflare IP 优选”。"]
+          ["请先在插件参数中填写 Host 映射域名并执行“开始 Cloudflare IP 优选”。"]
         );
       }
 
@@ -3172,12 +3451,13 @@
 
       const notes = [
         "以下展示的是历史优选记录，并非本次实时测速。",
-        `当前网络变化或超过 24 小时后，建议重新执行实时优选。`,
+        "当前网络变化或超过 24 小时后，建议重新执行实时优选。",
       ];
       if (saved.note) notes.push(saved.note);
 
       return formatter.buildSuccessResultPayload({
         domain: saved.domain,
+        probeDomain: saved.probeDomain,
         hostMapping,
         ranking: {
           credibility: saved.credibility,
@@ -3186,7 +3466,6 @@
           currentComparison: { hasCurrent: false, message: "" },
         },
         probeResult: null,
-        plan: { optimizationTarget: saved.optimizationTarget },
         config,
         notes,
         isHistorical: true,
@@ -3233,13 +3512,12 @@
       const url = "https://www.cloudflare.com/ips-v4";
       dbg.add(`请求 ${url} | 路由=跟随Loon规则(未强制DIRECT) | 超时=8000ms | 模式=${rt.configSummary.runningModelLabel}`);
 
-      // Do NOT pass node:"DIRECT" so Loon routes www.cloudflare.com through user's [Rule] (proxy/direct rules).
+      // Do NOT pass node:"DIRECT" so Loon routes www.cloudflare.com via user's [Rule].
       const res = await runtime.httpRequest(
         "get",
         {
           url,
           timeout: 8000,
-          "auto-redirect": false,
           headers: {
             "User-Agent": probe.DEFAULT_SAFARI_UA,
             Accept: "text/plain,*/*",
@@ -3284,7 +3562,7 @@
       const uniqueCidrs = Array.from(new Set(validCidrs));
       if (uniqueCidrs.length < 10) {
         const fallback = candidatePool.getEffectiveCidrMeta(env);
-        dbg.add(`解析行数=${lines.length} 合法CIDR=${uniqueCidrs.length} 片段=${String(res.body).replace(/\s+/g, " ").slice(0, 80)}`);
+        dbg.add(`解析行数=${lines.length} 合法CIDR=${uniqueCidrs.length}`);
         return formatter.buildErrorPayload(
           "官方网段校验失败",
           `响应仅包含 ${uniqueCidrs.length} 个合法公网 CIDR，怀疑遭到拦截或返回异常页面。`,
@@ -3323,35 +3601,52 @@
       };
     }
 
+    async function handleDiagnose(config, env) {
+      const ips = config.currentIps && config.currentIps.length ? config.currentIps : config.customIps || [];
+      return diagnose.runNetworkDiagnostics(
+        {
+          domain: config.mappingDomain || config.domain,
+          probeDomain: config.probeDomain,
+          ipA: ips[0] || "",
+          ipB: ips[1] || "",
+        },
+        env
+      );
+    }
+
     async function handleOptimize(config, env) {
       const rt = runtime.detectRuntime(env);
       if (!rt.hasHttpClient) {
         return formatter.buildErrorPayload("环境异常", "当前环境缺少 $httpClient 接口，无法执行网络测速。");
       }
 
-      if (!config.domain) {
+      if (!config.mappingDomain) {
         const hint = config.rawDomain
           ? `输入的“${config.rawDomain}”不是合法纯域名（请勿包含协议头、端口、路径或通配符）。`
-          : "未填写目标域名，请先在插件参数中填写需要优化的域名。";
+          : "未填写 Host 映射域名，请先在插件参数中填写需要生成规则的目标域名。";
         return formatter.buildErrorPayload("参数错误：目标域名无效", hint);
+      }
+
+      if (config.probeDomainInvalid) {
+        return formatter.buildErrorPayload(
+          "参数错误：测速业务域名无效",
+          `“${config.rawProbeDomain}”不是合法纯域名。`
+        );
       }
 
       if (config.probeUrlInvalid) {
         return formatter.buildErrorPayload(
           "参数错误：自定义测速 URL 无效",
-          `“${config.probeUrlRaw}”不是有效的 http/https URL。`
+          `“${config.probeUrlRaw}”不是有效的 HTTP URL。`
         );
       }
 
-      let parsedNode = null;
-      if (config.nodeTemplate) {
-        parsedNode = nodeParser.parseNodeTemplate(config.nodeTemplate);
-        if (!parsedNode.ok) {
-          return formatter.buildErrorPayload("节点模板解析失败", parsedNode.error, [
-            "高级模式要求粘贴单条完整的 Loon 节点配置（如 VLESS / VMess / Trojan）。",
-            "若只需普通模式参考，请清空“节点模板”参数后重试。",
-          ]);
-        }
+      if (config.probeUrlHttpsUnsupported) {
+        return formatter.buildErrorPayload(
+          "不支持的测速 URL 协议 (https://)",
+          "Loon $httpClient 在无代理节点下无法将自定义 https:// 域名 URL 定向至指定候选 IP（直接请求域名会绕过候选 IP 走 DNS）。如需 HTTP 下载测速，请填入可直连 HTTP 200 的 http:// 测速地址；否则请留空。",
+          []
+        );
       }
 
       const dbg = createDebugCollector(config.debug);
@@ -3368,13 +3663,8 @@
       }
 
       try {
-        const plan = probe.buildProbePlan(config, parsedNode);
+        const plan = probe.buildProbePlan(config);
         const notes = [];
-        if (plan.modeType === "L1") {
-          notes.push("普通模式受 Loon $httpClient API 限制无法固定 IP 进行 TLS/HTTPS 直连，本轮结果为 L1 HTTP 边缘参考。");
-        } else if (parsedNode && parsedNode.skipCertVerify) {
-          notes.push("⚠️ 注意：你提供的节点模板开启了 skip-cert-verify=true，TLS 证书校验已被你自己的模板禁用。");
-        }
         if (config.useInProxy) {
           notes.push("已按设置附加 use-in-proxy=true；请确认该行为符合你对节点自身及代理内解析的预期。");
         }
@@ -3383,37 +3673,52 @@
           `环境: ${rt.loonInfo.raw || "未知"} | 路由=${rt.configSummary.runningModelLabel} | 域=${rt.configSummary.networkScope}`
         );
         dbg.add(
-          `配置: domain=${config.domain} mode=${config.mode} tier=${plan.modeType} target=${plan.optimizationTarget} 候选=${config.preset.candidateCount} 并发=${config.preset.coarseConcurrency}`
+          `配置: map=${config.mappingDomain} probe=${plan.probeDomain} probeMode=${plan.requestedProbeMode} mode=${config.mode}`
         );
 
         const cidrMeta = candidatePool.getEffectiveCidrMeta(env);
+        const cfEntries = utils.buildCidrMatcher(cidrMeta.cidrs);
         dbg.add(`CIDR: ${cidrMeta.version} (${cidrMeta.cidrs.length}段, cache=${Boolean(cidrMeta.fromCache)})`);
 
         let dnsIps = [];
+        let dnsSummary = "未启用";
         if (config.dnsLookup) {
           if (rt.hasDnsQuery) {
-            const dnsRes = await runtime.dnsQuery(config.domain, env, 3000);
+            const dnsRes = await runtime.dnsQuery(plan.probeDomain, env, 3000);
+            const cfDnsIps = dnsRes.addresses.filter((ip) => utils.isValidCloudflareIPv4(ip, cfEntries));
+            const filteredDnsCount = dnsRes.addresses.length - cfDnsIps.length;
+            dnsIps = cfDnsIps;
+            dnsSummary = dnsRes.ok
+              ? `成功(A=${dnsRes.addresses.length}, CF=${cfDnsIps.length}${filteredDnsCount ? `, 非CF过滤=${filteredDnsCount}` : ""}${dnsRes.fromCache ? ", 缓存" : ""})`
+              : `未取到有效IPv4(${dnsRes.reason})`;
             dbg.add(
-              `DNS(${dnsRes.form || "-"}): ok=${dnsRes.ok} raw=${dnsRes.rawShape || "-"} ipv4=${dnsRes.addresses.length} ${dnsRes.reason || ""}`
+              `DNS(${plan.probeDomain}): status=${dnsRes.status} A=${dnsRes.addresses.join(",") || "无"} CF=${cfDnsIps.length} AAAA=${dnsRes.ipv6Count || 0} cache=${dnsRes.fromCache} srv=${dnsRes.server || "-"}`
             );
-            if (dnsRes.ok) {
-              dnsIps = dnsRes.addresses;
-            } else {
+            if (!dnsRes.ok) {
               notes.push(`DNS 对照未获取有效地址 (${dnsRes.reason})，已跳过 DNS 候选。`);
+            } else if (cfDnsIps.length === 0 && dnsRes.addresses.length > 0) {
+              notes.push(`DNS 返回 ${dnsRes.addresses.length} 个地址但均非 Cloudflare 官方 IPv4，已安全过滤。`);
             }
           } else {
+            dnsSummary = "当前版本不支持($dns.query需Build 988+)";
             dbg.add("DNS: $dns.query 不可用 (需 Build 988+)");
             notes.push("当前 Loon 版本不支持 $dns.query (需 Build 988+)，已跳过 DNS 对照候选。");
           }
         }
 
-        const scopeKey = history.makeScopeKey(rt.configSummary.networkScope, config.domain, plan.modeType);
+        const tierHint = plan.requestedProbeMode === "https-node" ? "L2" : "L1";
+        const scopeKey = history.makeScopeKey(
+          rt.configSummary.networkScope,
+          config.mappingDomain,
+          plan.probeDomain,
+          tierHint
+        );
         const state = history.loadState(env);
         const historySeeds = config.history ? history.getHistoricalSeeds(state, scopeKey) : [];
 
         const pool = candidatePool.buildCandidatePool({
           targetCount: config.preset.candidateCount,
-          currentIp: config.currentIp,
+          currentIps: config.currentIps,
           customIps: config.customIps,
           dnsIps,
           historySeeds,
@@ -3421,8 +3726,8 @@
         });
         dbg.add(`候选池: 总计=${pool.candidates.length} 历史种子=${historySeeds.length} 过滤=${pool.rejected.length}`);
 
-        if (config.currentIpRaw && !config.currentIp) {
-          notes.push(`已忽略格式无效的“当前使用 IP”：${config.currentIpRaw}`);
+        if (config.invalidCurrentIps.length) {
+          notes.push(`已忽略无效“当前使用 IP”：${config.invalidCurrentIps.join(", ")}`);
         }
         if (config.invalidCustomIps.length) {
           notes.push(`已忽略无效自定义 IP：${config.invalidCustomIps.join(", ")}`);
@@ -3435,45 +3740,80 @@
           return formatter.buildErrorPayload("候选 IP 池为空", "没有可用于测试的官方 Cloudflare IPv4 候选。", [], dbg.list());
         }
 
-        const probeResult = await probe.runStagedProbes(pool.candidates, config, plan, parsedNode, env);
+        const probeResult = await probe.runStagedProbes(pool.candidates, config, plan, env);
+        if (probeResult.capabilityNote) {
+          notes.push(probeResult.capabilityNote);
+        }
         for (const sample of probeResult.debugSamples || []) {
           dbg.add(`样本: ${sample}`);
         }
         dbg.add(
-          `阶段统计: 入围=${probeResult.finalistCount || 0} 早停剪枝=${probeResult.earlyPrunedCount || 0} 请求=${probeResult.budget.requestsUsed} 流量=${Math.round(probeResult.budget.bytesDownloaded / 1024)}KB 耗时=${probeResult.budget.elapsedMs}ms`
+          `阶段统计: 方式=${probeResult.activeMethod} 入围=${probeResult.finalistCount || 0} 早停剪枝=${probeResult.earlyPrunedCount || 0} 已发请求=${probeResult.budget.requestsUsed} 应用层正文=${Math.round(probeResult.budget.bytesDownloaded / 1024)}KB 耗时=${probeResult.budget.elapsedMs}ms`
         );
 
-        if (probeResult.throughputNote) notes.push(probeResult.throughputNote);
+        if (probeResult.throughputNote && !probeResult.preflightAborted) notes.push(probeResult.throughputNote);
         if (probeResult.budget.abortedReason) notes.push(probeResult.budget.abortedReason);
 
-        const ranking = scoring.scoreAndRank(probeResult, config, plan);
+        const ranking = scoring.scoreAndRank(probeResult, config);
+        const finalScopeKey = history.makeScopeKey(
+          rt.configSummary.networkScope,
+          config.mappingDomain,
+          plan.probeDomain,
+          probeResult.activeMethod === "https-node" ? "L2" : "L1"
+        );
 
         if (!ranking.selected.length) {
-          // Persist evaluated candidate fail counts WITHOUT overwriting last valid result
           history.recordRunOutcome(
             env,
-            scopeKey,
+            finalScopeKey,
             {
-              domain: config.domain,
+              domain: config.mappingDomain,
               networkScope: rt.configSummary.networkScope,
               credibility: ranking.credibility,
             },
             ranking.allEvaluated,
-            null
+            null,
+            Date.now(),
+            { skipCandidatePenalty: probeResult.systemicFailure }
           );
 
           const failSummary = formatter.summarizeFailures(ranking.allEvaluated);
           dbg.add(`淘汰汇总: ${failSummary}`);
+
+          const edgeCount = (probeResult.edgeReferenceCandidates || []).length;
+          const timeoutCount = ranking.allEvaluated.filter((r) => r.timeouts > 0 && !r.httpReachable).length;
+          const httpsVerifiedCount = ranking.allEvaluated.filter((r) => r.httpsVerified).length;
+
+          const reasonTitle = probeResult.preflightAborted
+            ? probeResult.preflightReason === "https-node-unsupported"
+              ? "原生 443 https 节点探测预检未通过"
+              : "HTTP 探测未能验证业务域名路由"
+            : probeResult.systemicFailure
+            ? "所有探测均超时或无响应，可能当前网络或对应端口受限"
+            : "所有候选 IP 均未通过质量门槛";
+
+          const compactNotificationBody = [
+            `原因：${reasonTitle}`,
+            `测速域：${plan.probeDomain} | 方式：${probeResult.activeMethod}`,
+            `DNS：${dnsSummary}`,
+            `HTTP 边缘响应：${edgeCount} | 超时：${timeoutCount} | 443 TLS 已验证：${httpsVerifiedCount}`,
+            "请点击查看报告详情，或运行“CF Optimizer · 网络能力诊断”排查环境",
+          ].join("\n");
+
           const details = [
-            `候选 ${pool.candidates.length} 个，均未达到通过门槛 (${failSummary})。`,
-            "已保留此前最近一次有效历史结果，未生成空 Host 规则。",
+            probeResult.preflightAborted ? probeResult.preflightMessage : `已测 ${probeResult.rows.length} 个候选 (${failSummary})。`,
+            "已保留此前最近一次有效历史结果，未生成推荐 Host 规则。",
             ...notes,
           ];
-          return formatter.buildErrorPayload("本次优选未找到可用 IP", "所有候选 IP 均未通过质量门槛。", details, dbg.list());
+
+          return formatter.buildErrorPayload("Cloudflare IP 优选未完成", reasonTitle, details, dbg.list(), {
+            compactNotificationBody,
+            edgeReferenceCandidates: probeResult.edgeReferenceCandidates,
+          });
         }
 
         const hostMapping = formatter.formatHostMapping(
-          config.domain,
+          config.mappingDomain,
           ranking.selected.map((r) => r.ip),
           {
             hostFormat: config.hostFormat,
@@ -3495,23 +3835,23 @@
 
         history.recordRunOutcome(
           env,
-          scopeKey,
+          finalScopeKey,
           {
-            domain: config.domain,
+            domain: config.mappingDomain,
             networkScope: rt.configSummary.networkScope,
             credibility: ranking.credibility,
           },
           ranking.allEvaluated,
           {
-            domain: config.domain,
+            domain: config.mappingDomain,
+            probeDomain: plan.probeDomain,
             ips: hostMapping.ips,
             hostFormat: config.hostFormat,
             useInProxy: config.useInProxy,
             credibility: ranking.credibility,
-            optimizationTarget: plan.optimizationTarget,
             testedAt: now,
             elapsedSec,
-            candidateCount: pool.candidates.length,
+            candidateCount: probeResult.rows.length,
             passedCount: ranking.rankedPassing.length,
             summaryLines,
             note: notes[0] || "",
@@ -3522,11 +3862,11 @@
         dbg.add(`入选: ${hostMapping.ips.join(",")}`);
 
         return formatter.buildSuccessResultPayload({
-          domain: config.domain,
+          domain: config.mappingDomain,
+          probeDomain: plan.probeDomain,
           hostMapping,
           ranking,
           probeResult,
-          plan,
           config,
           notes,
           debugLogs: dbg.list(),
@@ -3550,6 +3890,8 @@
           outcome = handleClearHistory(env);
         } else if (config.action === "update-cidrs") {
           outcome = await handleUpdateCidrs(env, config.debug);
+        } else if (config.action === "diagnose") {
+          outcome = await handleDiagnose(config, env);
         } else {
           outcome = await handleOptimize(config, env);
         }
@@ -3566,7 +3908,8 @@
         finish(outcome ? outcome.donePayload : undefined);
         return outcome;
       } catch (error) {
-        const message = error && error.message ? error.message : String(error);
+        const rawMsg = error && error.message ? error.message : String(error);
+        const message = runtime.redactSensitiveText(rawMsg);
         const errOutcome = formatter.buildErrorPayload("CF 优选运行异常", message);
         runtime.postNotification(
           errOutcome.notification.title,
@@ -3585,6 +3928,7 @@
       handleViewLast,
       handleClearHistory,
       handleUpdateCidrs,
+      handleDiagnose,
       handleOptimize,
     };
   })();
