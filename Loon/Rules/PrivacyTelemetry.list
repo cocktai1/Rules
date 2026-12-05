@@ -25,3 +25,6 @@ DOMAIN-SUFFIX,telemetry.nextjs.org
 
 # ===== Adblock Plus 遥测 =====
 DOMAIN-SUFFIX,adblockplus.telemetry.eyeo.com
+
+# ===== LaunchDarkly 遥测 =====
+DOMAIN,events.launchdarkly.com
